@@ -20,8 +20,8 @@
   <img src="https://img.shields.io/badge/Next.js-0b0710?style=for-the-badge&logo=nextdotjs&logoColor=white" alt="Next.js" />
 </p>
 
-Four NFT collections on Solana, a Rust indexer that knows everything about them,
-an on-chain raffle program and six web apps on top — all built in the open.
+Four NFT collections on Solana, an on-chain raffle program anyone can read and verify,
+a Rust indexer that knows everything about them, and six web apps on top.
 
 </div>
 
@@ -60,22 +60,40 @@ It is one transaction, so if the mint fails, neither piggy burns.
 
 <hr/>
 
-<h2 align="center">Repos</h2>
+<h2 align="center">Open source</h2>
 
-| Repo | Lang | What it does | Status |
-|---|---|---|---|
-| [`indexer`](https://github.com/piggygang/indexer) | Rust | Indexes every Piggy NFT — traits, owners and full history — and serves them over a REST API | ✅ **Live** · [api.indexer.piggygang.net](https://api.indexer.piggygang.net/v1/collections) |
-| [`raffles-program`](https://github.com/piggygang/raffles-program) | Rust | The Anchor program behind Raffles — prize escrow, free entries, the draw and rent refunds | 🔨 Building |
-| [`explorer`](https://github.com/piggygang/explorer) | TypeScript | Search the collections by trait, look up a wallet, read an NFT's history | ✅ **Live** · [explorer.piggygang.net](https://explorer.piggygang.net) |
-| [`dressme`](https://github.com/piggygang/dressme) | TypeScript | Dress your piggy up in any traits you like and download the picture | ✅ **Live** · [dressme.piggygang.net](https://dressme.piggygang.net) |
-| [`raffles`](https://github.com/piggygang/raffles) | TypeScript | Free raffles for holders — nobody ever pays to enter | 🧪 Preview · [raffles.piggygang.net](https://raffles.piggygang.net) |
-| [`migrate`](https://github.com/piggygang/migrate) | TypeScript | Swap your piggy to the new art — two Piggy SOL Gang in, one Piggy Gang out | 🔨 Building |
-| [`alpha-art`](https://github.com/piggygang/alpha-art) | TypeScript | alpha.art coming back as an open Solana marketplace | 🧪 Preview · [alpha.art](https://alpha.art) |
-| [`website`](https://github.com/piggygang/website) | TypeScript | The hub — every app and collection in one place | ✅ **Live** · [piggygang.net](https://piggygang.net) |
+The code that holds the prizes and picks the winners is public. Everything else is private.
+
+| Repo | Lang | What it is | License | Status |
+|---|---|---|---|---|
+| [`raffles`](https://github.com/piggygang/raffles) | Rust | The Anchor program behind Raffles — prize escrow, free entries, the draw and rent refunds | MIT | 🔨 Building |
+
+Every deploy of the program ships a reproducible build, so you can build it yourself and check
+that the hash on chain matches. The apps, the indexer and our infrastructure live in private repos:
+they run our services, and they hold the keys and tooling to do it. What decides who wins stays in
+the open.
+
+Found a security issue? Please don't open a public issue — use **Report a vulnerability**
+in the repo's Security tab.
+
+<hr/>
+
+<h2 align="center">Apps & services</h2>
+
+| App | What it does | Status |
+|---|---|---|
+| **Indexer API** | Every Piggy NFT — traits, owners and full history — over a REST API | ✅ **Live** · [api.indexer.piggygang.net](https://api.indexer.piggygang.net/v1/collections) |
+| **Explorer** | Search the collections by trait, look up a wallet, read an NFT's history | ✅ **Live** · [explorer.piggygang.net](https://explorer.piggygang.net) |
+| **DressMe** | Dress your piggy up in any traits you like and download the picture | ✅ **Live** · [dressme.piggygang.net](https://dressme.piggygang.net) |
+| **Raffles** | Free raffles for holders — nobody ever pays to enter | 🧪 Preview · [raffles.piggygang.net](https://raffles.piggygang.net) |
+| **Migrate** | Swap your piggy to the new art — two Piggy SOL Gang in, one Piggy Gang out | 🔨 Building |
+| **Alpha Art** | alpha.art coming back as an open Solana marketplace | 🧪 Preview · [alpha.art](https://alpha.art) |
+| **The hub** | Every app and collection in one place | ✅ **Live** · [piggygang.net](https://piggygang.net) |
 
 **Next up**
 
 - **Raffles v1** — the program, a draw crank and the app, through devnet acceptance to mainnet.
+- **The program in the open** — Raffles under MIT, with its rules and fairness spec next to the code.
 - **Collection upgrades** — every collection's metadata on assets.piggygang.net, Pig Mud's image back, certified Piggy SOL Gang and Piggy Girl Gang collections, and full Piggy Gang history in Explorer.
 - **Migration** — migrate.piggygang.net opens to every holder.
 
@@ -87,8 +105,8 @@ It is one transaction, so if the mint fails, neither piggy burns.
 
 The backend is Rust 1.90 — actix-web, sqlx and Postgres 17.6, deployed on Railway.
 On chain, Raffles is an Anchor 1.2 program on Rust 1.95, tested in-process on LiteSVM.
-Every frontend is the same shape on purpose: Next.js 16 App Router, React 19,
-Tailwind v4, Node 24 and pnpm 11, on Vercel. Clone one and you already know the next.
+Every app lives in one Turborepo monorepo and shares one design system:
+Next.js 16 App Router, React 19, Tailwind v4, Node 24 and pnpm 11, on Vercel.
 
 <img src="https://go-skill-icons.vercel.app/api/icons?i=rust,actix,solana,postgres,typescript,nextjs,react,tailwind&perline=8" alt="Rust, Actix, Solana, Postgres, TypeScript, Next.js, React, Tailwind" />
 
