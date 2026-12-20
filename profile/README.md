@@ -102,4 +102,6 @@ Tailwind v4, Node 24 and pnpm 11, on Vercel. Clone one and you already know the 
 
 <sub>Piggy SOL Gang · Piggy Girl Gang · Piggy Gang · Pig Mud · $PIGGY</sub>
 
+<sub>CI runs on <a href="https://runs-on.com">RunsOn</a> runners in our own AWS account.</sub>
+
 </div>
