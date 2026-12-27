@@ -60,7 +60,16 @@ When RunsOn gives no runner, one pull request puts the jobs back on GitHub's:
 
 The pull request's own checks run its own workflows, so they are on GitHub's runners already and don't wait for RunsOn. Every run warns while the rollback lasts, and fails once its last day has passed. A tag's run doesn't fail then: nobody can change the date in a tag, and a release has to be able to run again. To end it, revert the pull request: the policy also fails when every job is back and `[rollback]` is still there.
 
-A job of a workflow in another repository has its `runs-on` there, and nothing in this one moves it, `[rollback]` included: that only allows GitHub's runners. Change that repository first, in the same way, and then put its new commit SHA into the call here. Where you can't change it, call a copy: put the workflow into this repository's `.github/workflows/`, set each `runs-on` in it to `ubuntu-24.04`, and keep its jobs' names, which are part of the checks' names. The policy reads the copy like any other workflow here, so `[rollback]` allows its runners. A workflow that the copy calls has a `runs-on` of its own: move it in the same way, and every one below it, and let each call name the moved one. The policy doesn't point out one you missed. Its jobs ask for RunsOn, which is right on any other day, and they wait.
+A `[[hosted]]` exception comes before the `[rollback]`. Where exceptions already cover every job you moved, the policy says that the `[rollback]` lets nothing through. Take those jobs out of the exceptions until they are back: an exception has no last day, so nothing would remind you of them.
+
+### Workflows of other repositories
+
+A job of a workflow in another repository has its `runs-on` there. Nothing in this repository moves it, `[rollback]` included: that only allows GitHub's runners. The same is true for each workflow that one calls, at every level. All of them have to move, each in one of two ways, and each call has to name the moved one, up to the call in this repository:
+
+- **Change it in its own repository**, as above. Its calls need the new commit SHA.
+- **Call a copy, where you can't change it.** Put it into the `.github/workflows/` of the repository that calls it, and into this one when its caller is a copy itself. Set each `runs-on` in it to `ubuntu-24.04`, and keep its jobs' names, which are part of the checks' names. A `./` call in a copy means the repository the copy is in.
+
+This repository needs its own `[rollback]` either way, because the policy follows each call. It doesn't point out a workflow you missed: its jobs ask for RunsOn, which is right on any other day, and they wait.
 
 ## Add it to a repository
 

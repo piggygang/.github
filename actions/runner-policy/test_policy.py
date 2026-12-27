@@ -193,6 +193,18 @@ class Rollback(unittest.TestCase):
         self.assertEqual(found(check(files, release)), [])
         self.assertIn("every job is back", found(check(files, release + self.until("2026-12-30")))[0][2])
 
+    def test_an_exception_can_hide_what_it_is_for(self):
+        either = "\"${{ github.ref_type == 'tag' && 'ubuntu-24.04' ||" \
+                 " format('runs-on={0}/runner=2cpu-linux-x64', github.run_id) }}\""
+        on = "{push: {branches: [main], tags: ['v*']}}"
+        entry = '[[hosted]]\nworkflow = "ci.yml"\njobs = ["build"]\nreason = "a tag\'s job"\n'
+        self.assertEqual(found(check({"ci.yml": workflow(either, on=on)}, entry)), [])
+        moved = {"ci.yml": workflow("ubuntu-24.04", on=on)}
+        [(level, _, message)] = found(check(moved, entry + self.until("2026-12-30")))
+        self.assertEqual(level, "reject")
+        self.assertIn("[[hosted]] covers the others", message)
+        self.assertEqual(found(check(moved, self.until("2026-12-30"))), [])
+
     def test_a_fork_stays_off_runs_on(self):
         files = self.HOSTED | {"pr.yml": workflow(OURS, on="pull_request")}
         self.assertEqual([level for level, _, _ in found(check(files, self.until("2026-12-30")))], ["reject"])

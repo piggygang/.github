@@ -1036,7 +1036,8 @@ def check(files: dict[str, str], config: Config, *, repository: str, today: date
                                   " or give it a new date"))
     elif rolling_back and not rollback_used:
         report.findings.append(Finding(
-            "reject", CONFIG, "", "the [rollback] lets nothing through: every job is back, so remove it"))
+            "reject", CONFIG, "", "the [rollback] lets nothing through: every job is back, so remove it,"
+                                  " or [[hosted]] covers the others, so take them out of it"))
     return report
 
 
