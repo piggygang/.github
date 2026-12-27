@@ -62,7 +62,7 @@ The pull request's own checks run its own workflows, so they are on GitHub's run
 
 ## Add it to a repository
 
-As a step of a job that already runs on every pull request, right after its checkout. A job of its own would start one more runner for a second of work. Where branch protection requires that job, it requires the policy.
+As a step of a job that already runs on every pull request, right after its checkout. A job of its own would start one more runner for a second of work. Make that job a required check on `main`, or a failed policy stops nothing. GitHub then requires the job, not this step in it: a pull request that takes the step out still passes, so its changes under `.github/` need a reader ([what it can't do](#what-it-cant-do)).
 
 ```yaml
 - uses: actions/checkout@v7
@@ -82,7 +82,6 @@ It reads only the checkout, follows no symbolic link in it, and asks GitHub for 
 **It covers the calls that a repository makes, not those that others make to it.** It follows a called workflow with the caller's event and inputs, so each caller needs the policy too. For a workflow that nothing in its own repository calls, it tries a push and a pull request of a caller it doesn't know, to find a mistake early.
 
 **It can't read a workflow in another private repository.** GitHub lets a job call one that is shared, but the job's token can't read the file. The call needs a review, and fails until the workflow is in a repository the token can read.
-
 
 CodeQL's default setup and Dependabot's updates have no workflow file. Their runners are repository settings.
 
