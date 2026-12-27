@@ -60,6 +60,8 @@ When RunsOn gives no runner, one pull request puts the jobs back on GitHub's:
 
 The pull request's own checks run its own workflows, so they are on GitHub's runners already and don't wait for RunsOn. Every run warns while the rollback lasts, and fails once its last day has passed. A tag's run doesn't fail then: nobody can change the date in a tag, and a release has to be able to run again. To end it, revert the pull request: the policy also fails when every job is back and `[rollback]` is still there.
 
+A job of a workflow in another repository has its `runs-on` there, and nothing in this one moves it. Change that repository first, in the same way, and then put its new commit SHA into the call here.
+
 ## Add it to a repository
 
 As a step of a job that already runs on every pull request, right after its checkout. A job of its own would start one more runner for a second of work. Make that job a required check on `main`, or a failed policy stops nothing. GitHub then requires the job, not this step in it: a pull request that takes the step out still passes, so its changes under `.github/` need a reader ([what it can't do](#what-it-cant-do)).

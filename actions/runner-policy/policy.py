@@ -55,6 +55,7 @@ FORBIDDEN_EVENTS = ("pull_request_target", "workflow_run")
 FORK_EVENTS = ("merge_group", "pull_request_review", "pull_request_review_comment")
 
 MAX_VALUES = 256
+MAX_TEXT = 100_000
 MAX_CALLS = 10
 
 
@@ -137,9 +138,11 @@ UNKNOWN_TEXT = "<unknown>"  # an unknown value inside a longer text
 _MARK = f" {secrets.token_hex(8)}"
 RUN_ID = f"<run id{_MARK}>"
 FORK_OWNER = f"<fork{_MARK}>"
-FORK = f"{FORK_OWNER}/repository"
+FORK_NAME = f"<fork's name{_MARK}>"
+FORK = f"{FORK_OWNER}/{FORK_NAME}"
 CALLER_NAME = f"<caller{_MARK}>"
 CALLER = f"{OWNER}/{CALLER_NAME}"  # a repository of ours that calls a workflow of this one
+_MARKS = re.compile(f"({'|'.join(map(re.escape, (RUN_ID, FORK_OWNER, FORK_NAME, CALLER_NAME)))})")
 
 
 class Open(dict):
@@ -343,7 +346,7 @@ def _number(value):
     if not isinstance(value, str):
         return math.nan
     text = value.strip(" \t\r\n")
-    if re.fullmatch(r"[-+]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?", text):
+    if re.fullmatch(r"[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?", text):
         number = float(text)
         return number if math.isfinite(number) else UNKNOWN
     if re.fullmatch(r"0x[0-9a-fA-F]+|0o[0-7]+", text):  # 32 bits, and what is over comes out negative
@@ -362,28 +365,29 @@ def _apart(a: str, b: str) -> bool:
     return any(one in (FORK, FORK_OWNER) and other.lower().split("/")[0] == OWNER for one, other in ((a, b), (b, a)))
 
 
-def _may_be(marked: str, text: str) -> bool:
-    """Whether a text with a mark in it can be this other one on GitHub."""
-    pattern = re.escape(marked)
-    for mark, those in ((RUN_ID, "[0-9]+"), (FORK, ".+"), (FORK_OWNER, ".+"), (CALLER_NAME, ".+")):
-        pattern = pattern.replace(re.escape(mark), those)
-    return re.fullmatch(pattern, text, re.IGNORECASE | re.DOTALL) is not None
-
-
 def _same_text(a: str, b: str) -> list[bool]:
     if a == b:
         return [True]
     if _apart(a, b):
         return [False]
-    if has_mark(a) and has_mark(b):  # what both start with says nothing
-        start = len(os.path.commonprefix([a, b]))
-        a, b = a[start:], b[start:]
+    one, other = ([piece for piece in _MARKS.split(text) if piece] for text in (a, b))
+    same = sum(1 for _ in itertools.takewhile(lambda pair: pair[0] == pair[1], zip(one, other)))
+    one, other = one[same:], other[same:]  # what both start with says nothing
+    if sum(map(has_mark, one)) < sum(map(has_mark, other)):
+        one, other = other, one
+    marks = [piece for piece in one if has_mark(piece)]
     # GitHub ignores case, and .NET's rules for that aren't Python's past ASCII.
-    if not (a + b).isascii() or has_mark(a) and has_mark(b):
+    if len(marks) > 1 or has_mark(other) or not "".join(one + other).isascii():
         return [True, False]
-    if has_mark(a) or has_mark(b):
-        return [True, False] if (_may_be(a, b) if has_mark(a) else _may_be(b, a)) else [False]
-    return [a.upper() == b.upper()]
+    text = "".join(other).upper()
+    if not marks:
+        return ["".join(one).upper() == text]
+    place = one.index(marks[0])
+    before, after = ("".join(pieces).upper() for pieces in (one[:place], one[place + 1:]))
+    between = text[len(before):len(text) - len(after)]
+    fits = (text == before + between + after and between
+            and (marks[0] != RUN_ID or between.isdigit()))
+    return [True, False] if fits else [False]
 
 
 def _compare(operator: str, a, b) -> list[bool]:
@@ -427,6 +431,13 @@ def as_text(value) -> str:
     return str(value)
 
 
+def _joined(separator: str, parts: list[str]):
+    """No label or name is near the limit, and calls inside each other could
+    make a text grow without end."""
+    size = sum(map(len, parts)) + len(separator) * len(parts)
+    return separator.join(parts) if size <= MAX_TEXT else UNKNOWN
+
+
 def _json_number(text: str) -> float:
     if not math.isfinite(number := float(text)):
         raise ValueError(f"{text} isn't a number in JSON, or is too large")
@@ -441,8 +452,9 @@ def _call(name: str, arguments: tuple):
             template, rest = as_text(arguments[0]), [as_text(argument) for argument in arguments[1:]]
             if not re.fullmatch(r"(?:[^{}]|\{\{|\}\}|\{[0-9]+\})*", template):
                 return UNKNOWN  # an error on GitHub
-            braces = {"{{": "{", "}}": "}"}
-            return re.sub(r"\{\{|\}\}|\{([0-9]+)\}", lambda m: braces.get(m[0]) or rest[int(m[1])], template)
+            parts = re.split(r"(\{\{|\}\}|\{[0-9]+\})", template)
+            parts[1::2] = [part[0] if part in ("{{", "}}") else rest[int(part[1:-1])] for part in parts[1::2]]
+            return _joined("", parts)
         if name == "fromjson":
             return json.loads(arguments[0], parse_int=_json_number, parse_float=_json_number,
                               parse_constant=_json_number)
@@ -454,7 +466,7 @@ def _call(name: str, arguments: tuple):
             if isinstance(items, dict):
                 return ""
             separator = "," if isinstance(separator, (dict, list)) else as_text(separator)
-            return separator.join(map(as_text, items if isinstance(items, list) else [items]))
+            return _joined(separator, [as_text(item) for item in (items if isinstance(items, list) else [items])])
         if name in ("contains", "startswith", "endswith"):
             text, part = map(as_text, arguments)
             if any(isinstance(argument, (dict, list)) for argument in arguments):
@@ -497,7 +509,9 @@ def resolve(value, context: dict) -> list:
         if len(parts) == 1:
             return options[0]
         picks = _combine(options)
-        return [UNKNOWN] if picks is None else _distinct("".join(map(as_text, pick)) for pick in picks)
+        if picks is None:
+            return [UNKNOWN]
+        return _distinct(_joined("", [as_text(item) for item in pick]) for pick in picks)
     if isinstance(value, (list, dict)):
         if isinstance(value, dict) and any("${{" in as_text(key) for key in value):
             return [UNKNOWN]

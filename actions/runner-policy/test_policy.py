@@ -325,6 +325,11 @@ class Expressions(unittest.TestCase):
             (policy.RUN_ID, "123", [True, False]), (policy.RUN_ID, "a1", [False]), (policy.RUN_ID, "\u0661", [True, False]),
             (f"x={policy.RUN_ID}/a", f"x={policy.RUN_ID}/A", [True]), (f"{policy.RUN_ID}/a", f"{policy.RUN_ID}/b", [False]),
             (policy.FORK, "Piggygang/demo", [False]), (policy.FORK, "someone/else", [True, False]),
+            (f"{policy.FORK_OWNER}/demo", policy.FORK, [True, False]), (f"{policy.FORK_OWNER}/demo", "piggygang/demo", [True, False]),
+            (f"{policy.FORK_OWNER}/demo", "someone/else", [False]), (f"{policy.FORK_OWNER}/demo", "/demo", [False]),
+            (f"{policy.RUN_ID}1", f"1{policy.RUN_ID}", [True, False]), (f"{policy.FORK_OWNER}/a", policy.FORK_OWNER, [False]),
+            (f"{policy.RUN_ID}-{policy.RUN_ID}", "1-1", [True, False]), (f"a{policy.RUN_ID}a", "A1A", [True, False]),
+            (f"a{policy.RUN_ID}a", "a", [False]), (f"a{policy.RUN_ID}a", "aa", [False]), (f"a{policy.RUN_ID}", "b1", [False]),
             (policy.FORK, policy.CALLER, [False]), (policy.CALLER, "piggygang/demo", [True, False]),
             (policy.CALLER, "someone/else", [False]), (policy.FORK, policy.FORK, [True]),
             (f"{policy.RUN_ID}{policy.FORK}", f"{policy.FORK}{policy.RUN_ID}", [True, False]),
@@ -348,6 +353,7 @@ class Expressions(unittest.TestCase):
             "!contains(github.run_id, 'x')", f"{head}.full_name != 'someone-else/fork'", f"{head}.full_name != '<fork>/repository'",
             f"{head}.full_name == 'someone/else'", "github.run_id == '1'",
             f"!startsWith({head}.full_name, '<')", f"{head}.fork", f"!{head}.fork",
+            f"{head}.full_name == format('{{0}}/demo', {head}.owner.login)",
             "!github.event.pull_request.base.repo.fork", "github.event.pull_request.base.repo.fork",
         ):
             with self.subTest(condition=condition):
@@ -357,6 +363,23 @@ class Expressions(unittest.TestCase):
     def test_a_plain_scalar_is_what_it_is_to_github(self):
         doc = policy.load_workflow("on: push\njobs: {a: [1_0, 010, 1:30, 0o17, 0x1F, 1e3, .5, 2026-12-27, yes, ~, .INF, 1.10]}")
         self.assertEqual(doc["jobs"]["a"], ["1_0", 10, "1:30", 15, 31, 1000.0, 0.5, "2026-12-27", "yes", None, float("inf"), 1.1])
+
+    def test_an_expression_can_not_keep_the_policy_busy(self):
+        context = {"github": policy.Open(run_id=policy.RUN_ID)}
+        ids, digits, nested = "{0}" * 200, "1" * 200, "'aaaaaaaaaa'"
+        for _ in range(60):
+            nested = f"format('{{0}}{{0}}', {nested})"
+        for text, values in {
+            f"format('{ids}', github.run_id) == '{digits}x'": [True, False],
+            f"'{'1' * 200_000}x' == 1": [False],
+            f"{nested} == 'a'": [True, False],
+            f"join(fromJSON('[1,2,3]'), '{'a' * 60_000}')": [policy.UNKNOWN],
+        }.items():
+            with self.subTest(text=text[:60]):
+                self.assertEqual(policy.resolve(f"${{{{ {text} }}}}", context), values)
+        half = f"${{{{ format('{{0}}', '{'a' * 60_000}') }}}}"
+        self.assertEqual(policy.resolve(half, {}), ["a" * 60_000])
+        self.assertEqual(policy.resolve(half + half, {}), [policy.UNKNOWN])
 
     def test_text_around_an_expression(self):
         self.assertEqual(policy.resolve("a-${{ '}}' }}-${{ github.sha }}", self.CONTEXT), ["a-}}-<unknown>"])
