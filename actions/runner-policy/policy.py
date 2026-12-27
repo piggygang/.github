@@ -49,7 +49,8 @@ ROLLBACK_MAX_DAYS = 14
 # can write.
 FORBIDDEN_EVENTS = ("pull_request_target", "workflow_run")
 # Events that can run a fork's code, and whose payload the fork check in
-# `runs-on` doesn't cover.
+# `runs-on` doesn't cover. Their jobs are on GitHub's runners in a private
+# repository too, so that it can be made public.
 FORK_EVENTS = ("merge_group", "pull_request_review", "pull_request_review_comment")
 
 MAX_VALUES = 256
@@ -543,7 +544,7 @@ def scenarios(event: str, config: dict, repository: str, private: bool) -> list[
         # A private repository runs no workflow for a fork's pull request.
         return [ours] if private else [ours, fork]
     if event in FORK_EVENTS:
-        return [Scenario(event, event, private, _github(event, repository, private))]
+        return [Scenario(event, event, False, _github(event, repository, private))]
     if event == "push":
         # A filter for branches alone leaves tags out, and the other way round.
         branches = "branches" in config or "branches-ignore" in config
@@ -762,13 +763,14 @@ class Report:
 
 
 def check(files: dict[str, str], config: Config, *, repository: str, private: bool, today: datetime.date,
-          get=fetch) -> Report:
+          tag: bool = False, get=fetch) -> Report:
     """Every job of a checkout's workflows, and what is wrong with its runner."""
     report = Report()
     reader = Reader(files, config.runners, get)
     # What is wrong, once, with the scenarios it is wrong in.
     wrong: dict[tuple[str, str, str, str], list[str]] = {}
-    rolling_back = config.rollback_until is not None and today <= config.rollback_until
+    # A tag keeps its files, so nobody could give its [rollback] another day.
+    rolling_back = config.rollback_until is not None and (tag or today <= config.rollback_until)
     rollback_used = False
 
     documents, called = {}, set()
@@ -922,7 +924,8 @@ def main(arguments: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Hold a checkout's workflows to the organization's runners.")
     parser.add_argument("--repository", required=True, help="owner/name")
     parser.add_argument("--root", type=Path, default=Path("."), help="the checkout (default: here)")
-    parser.add_argument("--private", action="store_true", help="a private repository, which no fork's code runs in")
+    parser.add_argument("--private", action="store_true", help="a private repository, which runs no fork's pull request")
+    parser.add_argument("--tag", action="store_true", help="a tag's checkout, whose [rollback] has no last day")
     options = parser.parse_args(arguments)
     if options.repository.split("/")[0].casefold() != OWNER:
         print(f"{options.repository} is a copy under another owner: these are {OWNER}'s runners, so nothing to check")
@@ -932,7 +935,8 @@ def main(arguments: list[str] | None = None) -> int:
         files = read_checkout(options.root)
         path = options.root / CONFIG
         config = read_config(path.read_text(encoding="utf-8") if path.is_file() else "", today)
-        report = check(files, config, repository=options.repository, private=options.private, today=today)
+        report = check(files, config, repository=options.repository, private=options.private, today=today,
+                       tag=options.tag)
     except (PolicyError, OSError, UnicodeDecodeError) as err:
         print(f"::error::{_escape(str(err))}" if os.environ.get("GITHUB_ACTIONS") else f"error: {err}")
         return 2

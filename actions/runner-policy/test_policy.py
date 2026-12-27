@@ -31,10 +31,10 @@ def no_network(repository, path, sha):
     raise ValueError("not in this test")
 
 
-def check(files, config="", *, repository="piggygang/demo", private=False, get=no_network, today=TODAY):
+def check(files, config="", *, repository="piggygang/demo", private=False, get=no_network, today=TODAY, tag=False):
     files = {f".github/workflows/{name}" if "/" not in name else name: text for name, text in files.items()}
     settings = policy.read_config(config, today)
-    return policy.check(files, settings, repository=repository, private=private, today=today, get=get)
+    return policy.check(files, settings, repository=repository, private=private, today=today, tag=tag, get=get)
 
 
 def found(report):
@@ -150,6 +150,11 @@ class Rollback(unittest.TestCase):
         self.assertIn("ended on 2026-12-26", message)
         self.assertIn("reject", [level for level, job, _ in found(check(self.HOSTED, self.until("2026-12-26"))) if job])
 
+    def test_a_tag_can_run_again_after_its_last_day(self):
+        self.assertEqual(found(check(self.HOSTED, self.until("2026-12-26"), tag=True)), [])
+        # The rest of the policy holds for it as for any run.
+        self.assertEqual([level for level, _, _ in found(check(self.HOSTED, tag=True))], ["reject"])
+
     def test_it_can_not_be_made_to_last(self):
         with self.assertRaisesRegex(policy.PolicyError, "more than 14 days"):
             check(self.HOSTED, self.until("2027-01-11"))
@@ -189,13 +194,18 @@ class ConfigFile(unittest.TestCase):
 
 
 class Repositories(unittest.TestCase):
-    def test_a_private_one_runs_no_fork(self):
-        files = {"ci.yml": workflow(OURS, on="[pull_request, merge_group]")}
+    def test_a_private_one_runs_no_forks_pull_request(self):
+        files = {"ci.yml": workflow(OURS, on="pull_request")}
         self.assertEqual(len(check(files).findings), 1)
         self.assertEqual(found(check(files, private=True)), [])
-        hosted = {"ci.yml": workflow("ubuntu-24.04", on="merge_group")}
-        self.assertEqual(found(check(hosted)), [])
-        self.assertEqual(len(check(hosted, private=True).findings), 1)
+
+    def test_a_merge_queue_is_on_githubs_runners_everywhere(self):
+        for private in (True, False):
+            with self.subTest(private=private):
+                self.assertEqual(found(check({"ci.yml": workflow("ubuntu-24.04", on="merge_group")}, private=private)), [])
+                [(level, _, message)] = found(check({"ci.yml": workflow(OURS, on="merge_group")}, private=private))
+                self.assertEqual(level, "reject")
+                self.assertIn("a fork's code would run on RunsOn", message)
 
     def test_a_workflow_that_only_others_call_can_get_any_input(self):
         text = "on: {workflow_call: {inputs: {runner: {default: 'ubuntu-latest'}}}}\n" \
@@ -290,6 +300,12 @@ class Command(unittest.TestCase):
         self.assertEqual(self.run_in({ci: workflow(OURS)})[0], 0)
         self.assertEqual(self.run_in({ci: workflow("ubuntu-24.04")})[0], 1)
         self.assertEqual(self.run_in({ci: workflow(OURS), policy.CONFIG: "x = 1"})[0], 2)
+
+    def test_a_tag_is_told_apart_by_its_option(self):
+        ended = '[rollback]\nreason = "RunsOn starts no runner"\nuntil = 2026-12-01\n'
+        files = {".github/workflows/ci.yml": workflow("ubuntu-24.04"), policy.CONFIG: ended}
+        self.assertEqual(self.run_in(files)[0], 1)
+        self.assertEqual(self.run_in(files, "--tag")[0], 0)
 
     def test_a_copy_under_another_owner_is_left_alone(self):
         code, out = self.run_in({".github/workflows/ci.yml": workflow("ubuntu-24.04")}, repository="someone/demo")

@@ -5,7 +5,7 @@ Fails a pull request when a job in the repository's workflows can get a runner i
 | Whose code runs | Runner |
 | --- | --- |
 | Ours: a push, a tag, a schedule, a manual run, a pull request from a branch of the repository | [RunsOn](https://runs-on.com), on a runner the policy names. A GitHub-hosted label is **rejected**. |
-| A fork's: its pull request, and in a public repository also `merge_group`, `pull_request_review` and `pull_request_review_comment` | GitHub's. A RunsOn label is **rejected**. |
+| A fork's: its pull request in a public repository, and `merge_group`, `pull_request_review` and `pull_request_review_comment` in any | GitHub's. A RunsOn label is **rejected**. |
 | Either, on `pull_request_target` or `workflow_run` | None. The events are **rejected**: they give a fork's code the repository's secrets. |
 | Not known: a job's output, a `vars` variable, a runner group, `self-hosted`, any other label, a called workflow at a branch or a tag | It **needs a review**, and fails until the workflow says what it means. |
 
@@ -54,7 +54,7 @@ When RunsOn gives no runner, one pull request puts the jobs back on GitHub's:
    until = 2027-01-10
    ```
 
-The pull request's own checks run its own workflows, so they are on GitHub's runners already and don't wait for RunsOn. Every run warns while the rollback lasts, and fails once its last day has passed. To end it, revert the pull request: the policy also fails when every job is back and `[rollback]` is still there.
+The pull request's own checks run its own workflows, so they are on GitHub's runners already and don't wait for RunsOn. Every run warns while the rollback lasts, and fails once its last day has passed. A tag's run doesn't fail then: nobody can change the date in a tag, and a release has to be able to run again. To end it, revert the pull request: the policy also fails when every job is back and `[rollback]` is still there.
 
 ## Add it to a repository
 
@@ -67,7 +67,9 @@ As a step of a job that already runs on every pull request, right after its chec
 
 It reads only the checkout, and asks GitHub for a called workflow of another repository when there is one. In a copy of the repository under another owner it does nothing.
 
-## What it can't see
+## What it can't do
+
+**It stops a merge, not a job.** The other jobs of a run start next to it, on whatever runner they name. So the job it's a step of has to be a required check on `main`.
 
 CodeQL's default setup and Dependabot's updates have no workflow file. Their runners are repository settings.
 

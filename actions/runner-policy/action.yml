@@ -18,10 +18,11 @@ runs:
     - name: Every job has a runner it may have
       shell: bash
       run: |
-        private=()
-        if [[ $PRIVATE == true ]]; then private=(--private); fi
+        options=()
+        if [[ $PRIVATE == true ]]; then options+=(--private); fi
+        if [[ $GITHUB_REF_TYPE == tag ]]; then options+=(--tag); fi
         /usr/bin/python3 -I -B "$GITHUB_ACTION_PATH/policy.py" \
-          --repository "$GITHUB_REPOSITORY" --root "$GITHUB_WORKSPACE" "${private[@]}"
+          --repository "$GITHUB_REPOSITORY" --root "$GITHUB_WORKSPACE" "${options[@]}"
       env:
         PRIVATE: ${{ github.event.repository.private }}
         # Reads a called workflow of another repository, when there is one.
