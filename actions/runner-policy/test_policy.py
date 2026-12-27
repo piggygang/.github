@@ -145,6 +145,20 @@ class Rollback(unittest.TestCase):
         both = self.HOSTED | {"other.yml": workflow(OURS)}
         self.assertEqual(found(check(both, self.until("2026-12-30"))), [])
 
+    def test_a_called_workflow_goes_back_in_its_own_repository_or_as_a_copy(self):
+        call = "on: {push: {branches: [main]}}\njobs:\n  ci: {uses: %s}\n"
+        there = workflow(OURS, on="workflow_call")
+        remote = {"ci.yml": call % f"someone/else/.github/workflows/ci.yml@{'a' * 40}"}
+        # The job stays on RunsOn, whatever this repository's own jobs do.
+        report = check(remote | {"other.yml": workflow("ubuntu-24.04")}, self.until("2026-12-30"), get=lambda *_: there)
+        self.assertEqual(found(report), [])
+        self.assertEqual({use.target.kind for use in report.uses if use.job == "ci/build"}, {"runs-on"})
+        moved = there.replace(OURS, "ubuntu-24.04")
+        for files in (remote, {"ci.yml": call % "./.github/workflows/copy.yml", "copy.yml": moved}):
+            with self.subTest(files=sorted(files)):
+                self.assertEqual([level for level, _, _ in found(check(files, get=lambda *_: moved))], ["reject"])
+                self.assertEqual(found(check(files, self.until("2026-12-30"), get=lambda *_: moved)), [])
+
     def test_it_ends(self):
         [(level, _, message)] = [item for item in found(check(self.HOSTED, self.until("2026-12-26"))) if not item[1]]
         self.assertEqual(level, "reject")

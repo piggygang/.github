@@ -60,7 +60,7 @@ When RunsOn gives no runner, one pull request puts the jobs back on GitHub's:
 
 The pull request's own checks run its own workflows, so they are on GitHub's runners already and don't wait for RunsOn. Every run warns while the rollback lasts, and fails once its last day has passed. A tag's run doesn't fail then: nobody can change the date in a tag, and a release has to be able to run again. To end it, revert the pull request: the policy also fails when every job is back and `[rollback]` is still there.
 
-A job of a workflow in another repository has its `runs-on` there, and nothing in this one moves it. Change that repository first, in the same way, and then put its new commit SHA into the call here.
+A job of a workflow in another repository has its `runs-on` there, and nothing in this one moves it, `[rollback]` included: that only allows GitHub's runners. Change that repository first, in the same way, and then put its new commit SHA into the call here. Where you can't change it, call a copy: put the workflow into this repository's `.github/workflows/`, set each `runs-on` in it to `ubuntu-24.04`, and keep its jobs' names, which are part of the checks' names. The policy reads the copy like any other workflow here, so `[rollback]` allows its runners.
 
 ## Add it to a repository
 
@@ -84,6 +84,8 @@ It reads only the checkout, follows no symbolic link in it, and asks GitHub for 
 **It covers the calls that a repository makes, not those that others make to it.** It follows a called workflow with the caller's event and inputs, so each caller needs the policy too. For a workflow that nothing in its own repository calls, it tries a push and a pull request of a caller it doesn't know, to find a mistake early.
 
 **It can't read a workflow in another private repository.** GitHub lets a job call one that is shared, but the job's token can't read the file. The call needs a review, and fails until the workflow is in a repository the token can read.
+
+**It needs GitHub's API for a workflow in another repository**, a public one too. When that doesn't answer, the check fails and says so. Run the job again.
 
 CodeQL's default setup and Dependabot's updates have no workflow file. Their runners are repository settings.
 
