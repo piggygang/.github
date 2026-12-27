@@ -32,6 +32,7 @@ import secrets
 import sys
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -78,7 +79,9 @@ class _Loader(yaml.SafeLoader):
     def construct_number(self, node):
         text = self.construct_scalar(node)
         if text[:2] in ("0x", "0o"):
-            return int(text[2:], 16 if text[1] == "x" else 8)
+            if (number := int(text[2:], 16 if text[1] == "x" else 8)) >= 2**31:
+                raise yaml.YAMLError(f"{text} has more than 31 bits")
+            return number
         return int(text) if re.fullmatch(r"[-+]?[0-9]+", text) else float(re.sub(r"\.(?=[inIN])", "", text))
 
 
@@ -135,7 +138,8 @@ _MARK = f" {secrets.token_hex(8)}"
 RUN_ID = f"<run id{_MARK}>"
 FORK_OWNER = f"<fork{_MARK}>"
 FORK = f"{FORK_OWNER}/repository"
-CALLER = f"{OWNER}/<caller{_MARK}>"  # a repository of ours that calls a workflow of this one
+CALLER_NAME = f"<caller{_MARK}>"
+CALLER = f"{OWNER}/{CALLER_NAME}"  # a repository of ours that calls a workflow of this one
 
 
 class Open(dict):
@@ -250,9 +254,9 @@ class _Expression:
             return tree
         if kind != "name":
             raise ValueError(f"unexpected {text!r}")
+        if text in ("true", "false", "null"):
+            return ("value", {"true": True, "false": False, "null": None}[text])
         name = text.lower()
-        if name in ("true", "false", "null"):
-            return ("value", {"true": True, "false": False, "null": None}[name])
         if not self._next_is("("):
             return ("context", name)
         self._take()
@@ -307,14 +311,18 @@ def _entry(value) -> list:
 def _member(base, key) -> list:
     if base is UNKNOWN or is_unknown(key) or has_mark(key) or key == "*":
         return [UNKNOWN]
-    if isinstance(base, dict):
-        same = {name: _compare("==", as_text(name), as_text(key)) for name in base}
-        for name, answers in same.items():
-            if answers == [True]:
-                return _entry(base[name])
-        return [UNKNOWN if isinstance(base, Open) or any(True in answers for answers in same.values()) else None]
-    if isinstance(base, list) and isinstance(key, (int, float)) and 0 <= key < len(base):
-        return [base[int(key)]]
+    if isinstance(base, list):
+        # Any key counts as a number here: '0', null and false are the first.
+        place = _number(key)
+        if place is UNKNOWN:
+            return [UNKNOWN]
+        return [base[math.floor(place)] if 0 <= place < len(base) else None]
+    if isinstance(base, dict) and not isinstance(key, (dict, list)):
+        same = [(name, _compare("==", as_text(name), as_text(key))) for name in base]
+        same = [(name, answers) for name, answers in same if True in answers]
+        if len(same) == 1 and same[0][1] == [True]:
+            return _entry(base[same[0][0]])
+        return [UNKNOWN if same or isinstance(base, Open) else None]
     return [None]
 
 
@@ -325,26 +333,57 @@ def truthy(value) -> bool:
 
 
 def _number(value):
-    """What GitHub makes of a value it needs a number for. Python's float()
-    takes more: 1_0, inf and the digits of every script."""
+    """What GitHub makes of a value it needs a number for (ParseNumber in the
+    ExpressionUtility.cs of actions/runner). Python's float() takes more: 1_0,
+    and the digits of every script."""
     if value is None:
         return 0.0
     if isinstance(value, (bool, int, float)):
         return float(value)
     if not isinstance(value, str):
         return math.nan
-    text = value.strip()
+    text = value.strip(" \t\r\n")
     if re.fullmatch(r"[-+]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?", text):
-        return float(text)
+        number = float(text)
+        return number if math.isfinite(number) else UNKNOWN
     if re.fullmatch(r"0x[0-9a-fA-F]+|0o[0-7]+", text):  # 32 bits, and what is over comes out negative
         number = int(text[2:], 16 if text[1] == "x" else 8)
         return float(number) if number < 2**31 else UNKNOWN
-    return {"": 0.0, "Infinity": math.inf, "-Infinity": -math.inf}.get(text, math.nan)
+    if text in ("", "Infinity", "-Infinity"):
+        return float(text or 0)
+    # The .NET versions differ on infinity in other spellings, and on white
+    # space and control characters.
+    odd = re.fullmatch(r"[-+]?infinity", text, re.IGNORECASE) or not re.fullmatch(r"[ -~]*", text)
+    return UNKNOWN if odd else math.nan
 
 
 def _apart(a: str, b: str) -> bool:
     """Whether one is a fork's name or owner, and the other is ours."""
     return any(one in (FORK, FORK_OWNER) and other.lower().split("/")[0] == OWNER for one, other in ((a, b), (b, a)))
+
+
+def _may_be(marked: str, text: str) -> bool:
+    """Whether a text with a mark in it can be this other one on GitHub."""
+    pattern = re.escape(marked)
+    for mark, those in ((RUN_ID, "[0-9]+"), (FORK, ".+"), (FORK_OWNER, ".+"), (CALLER_NAME, ".+")):
+        pattern = pattern.replace(re.escape(mark), those)
+    return re.fullmatch(pattern, text, re.IGNORECASE | re.DOTALL) is not None
+
+
+def _same_text(a: str, b: str) -> list[bool]:
+    if a == b:
+        return [True]
+    if _apart(a, b):
+        return [False]
+    if has_mark(a) and has_mark(b):  # what both start with says nothing
+        start = len(os.path.commonprefix([a, b]))
+        a, b = a[start:], b[start:]
+    # GitHub ignores case, and .NET's rules for that aren't Python's past ASCII.
+    if not (a + b).isascii() or has_mark(a) and has_mark(b):
+        return [True, False]
+    if has_mark(a) or has_mark(b):
+        return [True, False] if (_may_be(a, b) if has_mark(a) else _may_be(b, a)) else [False]
+    return [a.upper() == b.upper()]
 
 
 def _compare(operator: str, a, b) -> list[bool]:
@@ -355,14 +394,11 @@ def _compare(operator: str, a, b) -> list[bool]:
     if isinstance(a, (dict, list)) or isinstance(b, (dict, list)):
         return either if type(a) is type(b) else [operator == "!="]
     if isinstance(a, str) and isinstance(b, str):
-        if a != b:
-            if operator in ("==", "!=") and _apart(a, b):
-                return [operator == "!="]
-            # GitHub ignores case, and .NET's rules for that aren't Python's
-            # past ASCII.
-            if has_mark(a) or has_mark(b) or not (a + b).isascii():
-                return either
-            a, b = a.upper(), b.upper()
+        if operator in ("==", "!="):
+            return [answer == (operator == "==") for answer in _same_text(a, b)]
+        if has_mark(a + b) or not (a + b).isascii():
+            return either
+        a, b = a.upper(), b.upper()
     elif type(a) is not type(b) or not isinstance(a, bool):
         if has_mark(a) or has_mark(b):
             return either
@@ -391,8 +427,10 @@ def as_text(value) -> str:
     return str(value)
 
 
-def _no_constant(name: str):
-    raise ValueError(f"{name} isn't JSON")
+def _json_number(text: str) -> float:
+    if not math.isfinite(number := float(text)):
+        raise ValueError(f"{text} isn't a number in JSON, or is too large")
+    return number
 
 
 def _call(name: str, arguments: tuple):
@@ -401,16 +439,22 @@ def _call(name: str, arguments: tuple):
     try:
         if name == "format":
             template, rest = as_text(arguments[0]), [as_text(argument) for argument in arguments[1:]]
+            if not re.fullmatch(r"(?:[^{}]|\{\{|\}\}|\{[0-9]+\})*", template):
+                return UNKNOWN  # an error on GitHub
             braces = {"{{": "{", "}}": "}"}
-            return re.sub(r"\{\{|\}\}|\{(\d+)\}", lambda m: braces.get(m[0]) or rest[int(m[1])], template)
+            return re.sub(r"\{\{|\}\}|\{([0-9]+)\}", lambda m: braces.get(m[0]) or rest[int(m[1])], template)
         if name == "fromjson":
-            return json.loads(arguments[0], parse_int=float, parse_constant=_no_constant)
+            return json.loads(arguments[0], parse_int=_json_number, parse_float=_json_number,
+                              parse_constant=_json_number)
         if name == "contains" and isinstance(arguments[0], list):
             answers = [_compare("==", item, arguments[1]) for item in arguments[0]]
             return True if [True] in answers else UNKNOWN if [True, False] in answers else False
         if name == "join":
-            items = arguments[0] if isinstance(arguments[0], list) else [arguments[0]]
-            return as_text(arguments[1] if len(arguments) > 1 else ",").join(map(as_text, items))
+            items, separator = arguments if len(arguments) == 2 else (*arguments, ",")
+            if isinstance(items, dict):
+                return ""
+            separator = "," if isinstance(separator, (dict, list)) else as_text(separator)
+            return separator.join(map(as_text, items if isinstance(items, list) else [items]))
         if name in ("contains", "startswith", "endswith"):
             text, part = map(as_text, arguments)
             if any(isinstance(argument, (dict, list)) for argument in arguments):
@@ -455,6 +499,8 @@ def resolve(value, context: dict) -> list:
         picks = _combine(options)
         return [UNKNOWN] if picks is None else _distinct("".join(map(as_text, pick)) for pick in picks)
     if isinstance(value, (list, dict)):
+        if isinstance(value, dict) and any("${{" in as_text(key) for key in value):
+            return [UNKNOWN]
         items = value if isinstance(value, list) else list(value.values())
         picks = _combine([resolve(item, context) for item in items])
         if picks is None:
@@ -479,15 +525,27 @@ def matrix_legs(job: dict, context: dict) -> list[dict]:
     return _distinct(legs) if len(legs) <= MAX_VALUES else [Open()]
 
 
-def _surely_equal(a, b) -> bool:
-    if is_unknown(a) or is_unknown(b):
-        return False
-    if isinstance(a, dict) and isinstance(b, dict):
-        return a.keys() == b.keys() and all(_surely_equal(a[key], b[key]) for key in a)
-    if isinstance(a, list) and isinstance(b, list):
-        return len(a) == len(b) and all(map(_surely_equal, a, b))
-    number = all(isinstance(item, (int, float)) and not isinstance(item, bool) for item in (a, b))
-    return (number or type(a) is type(b)) and a == b
+def _fits(entry, value) -> list[bool]:
+    """Whether a value is the one an `include` or `exclude` entry names: every
+    answer GitHub can give. It compares each value inside the entry with ==
+    (MatrixFilter in actions/runner), so 1 is '1', and an object may have more."""
+    if not isinstance(entry, (dict, list)):
+        return _compare("==", value, entry)
+    answers = [
+        _distinct(answer for inner in _member(value, key) for answer in _fits(item, inner))
+        for key, item in (entry.items() if isinstance(entry, dict) else enumerate(entry))
+    ]
+    if [False] in answers:
+        return [False]
+    return [True] if all(answer == [True] for answer in answers) else [True, False]
+
+
+def _lower_keys(mapping: dict) -> dict:
+    """GitHub finds a matrix's names in any case."""
+    lower = {as_text(key).lower(): value for key, value in mapping.items()}
+    if len(lower) != len(mapping) or not "".join(lower).isascii():
+        raise ValueError("two names are the same to GitHub, or could be")
+    return lower
 
 
 def _expand(matrix) -> list[dict]:
@@ -501,29 +559,39 @@ def _expand(matrix) -> list[dict]:
         return [Open()]
     if not isinstance(include, list) or not all(isinstance(entry, dict) for entry in include):
         return [Open()]
+    exclude = [entry for entry in exclude if isinstance(entry, dict) and entry] if isinstance(exclude, list) else []
+    try:
+        axes = _lower_keys(axes)
+        include, exclude = [[_lower_keys(entry) for entry in entries] for entries in (include, exclude)]
+    except ValueError:
+        return [Open()]
     picks = _combine([value if isinstance(value, list) else [value] for value in axes.values()])
     if picks is None:
         return [Open()]
-    legs = [dict(zip(axes, pick, strict=True)) for pick in picks] if axes else []
-    # A leg goes only when it is certain that an entry matches it.
-    if isinstance(exclude, list):
-        legs = [
-            leg for leg in legs
-            if not any(isinstance(entry, dict) and entry
-                       and all(key in leg and _surely_equal(leg[key], value) for key, value in entry.items())
-                       for entry in exclude)
-        ]
-    # An entry joins every leg whose own values it doesn't change, else it is a
-    # leg of its own.
-    originals = [(leg, dict(leg)) for leg in legs]
+    legs = []
+    for pick in picks if axes else []:
+        leg = dict(zip(axes, pick, strict=True))
+        answers = [_fits(entry, leg) for entry in exclude if entry.keys() <= axes.keys()]
+        # A leg goes only when it is certain that an entry names it.
+        if [True] in answers:
+            continue
+        if include and [True, False] in answers:
+            return [Open()]
+        legs.append(leg)
+    # An entry gives what is new in it to every leg it names, and is a leg of
+    # its own when it names none.
+    added, alone = [{} for _ in legs], []
     for entry in include:
-        joined = [leg for leg, own in originals 
-                  if all(key not in own or _surely_equal(own[key], value) for key, value in entry.items())]
-        for leg in joined:
-            leg.update(entry)
-        if not joined:
-            legs.append(dict(entry))
-    return legs or [{}]
+        named = {key: value for key, value in entry.items() if key in axes}
+        answers = [_fits(named, leg) for leg in legs]
+        if [True, False] in answers:
+            return [Open()]
+        for more, answer in zip(added, answers, strict=True):
+            if answer == [True]:
+                more.update({key: value for key, value in entry.items() if key not in axes})
+        if [True] not in answers:
+            alone.append(entry)
+    return [leg | more for leg, more in zip(legs, added, strict=True)] + alone or [{}]
 
 
 # ---------------------------------------------------------------------------
@@ -598,8 +666,10 @@ def _github(event: str, repository: str, *, ref_type=UNKNOWN, fork: bool | None 
     else:
         head = FORK if fork else repository
         payload["pull_request"] = Open(
-            head=Open(repo=Open(full_name=head, fork=fork, owner=Open(login=head.split("/")[0]))),
-            base=Open(repo=Open(full_name=repository, fork=False, owner=Open(login=owner))),
+            # Not their `fork`: that says whether a repository is one of any other,
+            # which this one can be too.
+            head=Open(repo=Open(full_name=head, owner=Open(login=head.split("/")[0]))),
+            base=Open(repo=Open(full_name=repository, owner=Open(login=owner))),
         )
     return Open(event_name=event, repository=repository, repository_owner=owner, run_id=RUN_ID,
                 ref_type=ref_type, event=payload)
@@ -651,11 +721,16 @@ def typed(value, kind: str | None):
     return as_text(value)
 
 
+def input_specs(config: dict):
+    """The inputs of an event and what they say about each, in lower case."""
+    for name, spec in (config.get("inputs") or {}).items():
+        yield name, {as_text(key).lower(): value for key, value in spec.items()} if isinstance(spec, dict) else {}
+
+
 def dispatch_inputs(config: dict) -> dict:
     """What a manual run can give each input."""
     values = {}
-    for name, spec in (config.get("inputs") or {}).items():
-        spec = spec if isinstance(spec, dict) else {}
+    for name, spec in input_specs(config):
         if spec.get("type") == "boolean":
             values[name] = AnyOf([True, False])
         elif spec.get("type") == "choice" and isinstance(spec.get("options"), list):
@@ -686,7 +761,7 @@ LOCAL_CALL = re.compile(r"\./(\.github/workflows/[^/@]+\.ya?ml)")
 def fetch(repository: str, path: str, sha: str) -> str:
     """A called workflow's text from GitHub, at a commit."""
     request = urllib.request.Request(
-        f"https://api.github.com/repos/{repository}/contents/{path}?ref={sha}",
+        f"https://api.github.com/repos/{repository}/contents/{urllib.parse.quote(path)}?ref={sha}",
         headers={"Accept": "application/vnd.github.raw+json", "User-Agent": "runner-policy"},
     )
     if token := os.environ.get("GITHUB_TOKEN"):
@@ -768,8 +843,7 @@ class Reader:
         given = {as_text(name).upper(): value for name, value in given.items()} if isinstance(given, dict) else {}
         empty = {"boolean": False, "number": 0.0}
         values = {}
-        for name, spec in (config.get("inputs") or {}).items():
-            spec = spec if isinstance(spec, dict) else {}
+        for name, spec in input_specs(config):
             value = given.get(as_text(name).upper(), spec.get("default", empty.get(spec.get("type"), "")))
             values[name] = AnyOf(typed(choice, spec.get("type")) for choice in resolve(value, context))
         return values

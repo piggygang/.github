@@ -254,6 +254,12 @@ class Repositories(unittest.TestCase):
         self.assertEqual(asked, [("someone/else", ".github/workflows/outer.yml", sha),
                                  ("someone/else", ".github/workflows/inner.yml", sha)])
 
+    def test_a_called_workflows_path_is_asked_for_as_it_is(self):
+        with mock.patch("urllib.request.urlopen", side_effect=OSError("no network")) as opened, self.assertRaises(ValueError):
+            policy.fetch("someone/else", ".github/workflows/a#b?c%d.yml", "a" * 40)
+        self.assertEqual(opened.call_args[0][0].full_url, "https://api.github.com/repos/someone/else/contents/"
+                                                          f".github/workflows/a%23b%3Fc%25d.yml?ref={'a' * 40}")
+
     def test_a_workflow_that_calls_itself_ends(self):
         text = "on: [push, workflow_call]\njobs:\n  again: {uses: ./.github/workflows/ci.yml}\n"
         self.assertIn("the calls go too deep", found(check({"ci.yml": text}))[0][2])
@@ -292,6 +298,46 @@ class Expressions(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(policy.resolve(f"${{{{ {text} }}}}", self.CONTEXT), values)
 
+    def test_githubs_own_rules(self):
+        """From actions/runner v2.330.0, src/Sdk/DTExpressions2/Expressions2:
+        Index.cs, EvaluationResult.cs, ExpressionUtility.cs and Functions/."""
+        a_list, unknown = "fromJSON('[\"a\",\"b\"]')", policy.UNKNOWN
+        for text, values in {
+            f"{a_list}['1']": ["b"], f"{a_list}[null]": ["a"], f"{a_list}[true]": ["b"], f"{a_list}['']": ["a"],
+            f"{a_list}[1.9]": ["b"], f"{a_list}[2]": [None], f"{a_list}[-1]": [None], f"{a_list}['x']": [None],
+            f"{a_list}[{a_list}]": [None], f"{a_list}['0xffffffff']": [unknown],
+            "fromJSON('{\"1\":\"a\"}')[1]": ["a"], "fromJSON('{\"Object\":1}')[fromJSON('{}')]": [None],
+            "fromJSON('{\"a\":1,\"A\":2}').a": [unknown], "'a'['b']": [None],
+            "null >= null": [True], "null < 1": [True], "true == '1'": [True], "'x' == 0": [False], "'' == 0": [True],
+            "'x' != 0": [True], "fromJSON('{}') == ''": [False], "'0x1F' == 31": [True], "'0o17' == ' 15 '": [False],
+            "'0o17' == 15": [True], "' 15 ' == 15": [True], "'1_0' == 10": [False], "'+.5e1' == 5": [True],
+            "'Infinity' > 1": [True], "'INFINITY' > 1": [True, False], "'1e999' > 1": [True, False],
+            "TRUE": [unknown], "join(fromJSON('{}'))": [""], "join('a', 'b')": ["a"],
+            f"join({a_list}, fromJSON('[]'))": ["a,b"], f"join({a_list}, null)": ["ab"],
+            "format('{0:N}', 1)": [unknown], "format('{0}}', 1)": [unknown], "format('{{{0}}}', 1)": ["{1}"],
+            "format('{1}', 1)": [unknown], "contains(fromJSON('[1]'), '1')": [True], "fromJSON('NaN')": [unknown],
+        }.items():
+            with self.subTest(text=text):
+                self.assertEqual(policy.resolve(f"${{{{ {text} }}}}", self.CONTEXT), values)
+
+    def test_what_a_text_known_only_on_github_can_be(self):
+        for a, b, answers in (
+            (policy.RUN_ID, "123", [True, False]), (policy.RUN_ID, "a1", [False]), (policy.RUN_ID, "\u0661", [True, False]),
+            (f"x={policy.RUN_ID}/a", f"x={policy.RUN_ID}/A", [True]), (f"{policy.RUN_ID}/a", f"{policy.RUN_ID}/b", [False]),
+            (policy.FORK, "Piggygang/demo", [False]), (policy.FORK, "someone/else", [True, False]),
+            (policy.FORK, policy.CALLER, [False]), (policy.CALLER, "piggygang/demo", [True, False]),
+            (policy.CALLER, "someone/else", [False]), (policy.FORK, policy.FORK, [True]),
+            (f"{policy.RUN_ID}{policy.FORK}", f"{policy.FORK}{policy.RUN_ID}", [True, False]),
+        ):
+            for first, second in ((a, b), (b, a)):
+                with self.subTest(first=first, second=second):
+                    self.assertEqual(policy._compare("==", first, second), answers)
+                    self.assertEqual(policy._compare("!=", first, second), [not answer for answer in answers])
+        for operator in ("<", ">="):
+            self.assertEqual(policy._compare(operator, policy.RUN_ID, "5"), [True, False])
+            self.assertEqual(policy._compare(operator, "\u00df", "z"), [True, False])
+            self.assertEqual(policy._compare(operator, "a", "_"), [operator == "<"])
+
     def test_no_certain_answer_where_github_can_have_another(self):
         """A condition that is false here and true on GitHub hides its job."""
         head = "github.event.pull_request.head.repo"
@@ -301,7 +347,8 @@ class Expressions(unittest.TestCase):
             "format('{0}', 1e20) != '100000000000000000000'", "toJSON(1) != '1.0'", "github.run_id > 1",
             "!contains(github.run_id, 'x')", f"{head}.full_name != 'someone-else/fork'", f"{head}.full_name != '<fork>/repository'",
             f"{head}.full_name == 'someone/else'", "github.run_id == '1'",
-            f"!startsWith({head}.full_name, '<')",
+            f"!startsWith({head}.full_name, '<')", f"{head}.fork", f"!{head}.fork",
+            "!github.event.pull_request.base.repo.fork", "github.event.pull_request.base.repo.fork",
         ):
             with self.subTest(condition=condition):
                 text = f'on: pull_request\njobs:\n  a:\n    if: "{condition}"\n    runs-on: {OURS}\n'
@@ -317,6 +364,41 @@ class Expressions(unittest.TestCase):
     def test_too_many_values_are_unknown_and_not_dropped(self):
         many = {"inputs": {"n": policy.AnyOf(map(str, range(200)))}}
         self.assertEqual(policy.resolve("${{ inputs.n }}-${{ inputs.n }}", many), [policy.UNKNOWN])
+
+
+class Matrices(unittest.TestCase):
+    """MatrixBuilder.cs, in src/Sdk/WorkflowParser/Conversion of actions/runner."""
+
+    def legs(self, matrix):
+        return policy.matrix_legs(policy.load_workflow(f"on: push\njobs: {{a: {{strategy: {{matrix: {matrix}}}}}}}")["jobs"]["a"],
+                                  {"github": policy.Open(run_id=policy.RUN_ID)})
+
+    def test_an_entry_names_a_leg_as_github_compares_them(self):
+        for matrix, legs in {
+            "{os: [a], include: [{OS: b}]}": [{"os": "a"}, {"os": "b"}],
+            "{os: [a], include: [{os: A, n: 1}]}": [{"os": "a", "n": 1}],
+            "{v: [1], include: [{v: '1', n: 1}]}": [{"v": 1, "n": 1}],
+            "{t: [{os: a, cpu: 2}], include: [{t: {os: a}, n: 1}]}": [{"t": {"os": "a", "cpu": 2}, "n": 1}],
+            "{t: [[a, b]], include: [{t: [a], n: 1}, {t: [b], n: 2}]}": [{"t": ["a", "b"], "n": 1}, {"t": ["b"], "n": 2}],
+            "{os: [a, b], include: [{n: 1}, {os: b, n: 2}, {os: c}]}": [{"os": "a", "n": 1}, {"os": "b", "n": 2}, {"os": "c"}],
+            "{include: [{os: a}, {os: a, n: 1}]}": [{"os": "a"}, {"os": "a", "n": 1}],
+            "{os: [a, b], exclude: [{Os: A}], include: [{os: a, n: 1}]}": [{"os": "b"}, {"os": "a", "n": 1}],
+            "{os: [a, b], n: [1], exclude: [{os: a, n: 2}, {os: b, x: ~}]}": [{"os": "a", "n": 1}, {"os": "b", "n": 1}],
+        }.items():
+            with self.subTest(matrix=matrix):
+                self.assertEqual(self.legs(matrix), legs)
+
+    def test_any_leg_when_it_is_not_certain(self):
+        for matrix in ("{os: [\u00df], include: [{os: ss, n: 1}]}", "{os: [\u00df], exclude: [{os: ss}], include: [{n: 1}]}",
+                       "{id: ['${{ github.run_id }}'], include: [{id: 1, n: 1}]}", "{os: [a], '${{ insert }}': {n: [1]}}",
+                       "\"${{ fromJSON('{\\\"os\\\":[1],\\\"OS\\\":[2]}') }}\"", "{os: [a], include: [{'\u00e9': 1}]}"):
+            with self.subTest(matrix=matrix):
+                self.assertEqual(self.legs(matrix), [policy.Open()])
+                self.assertIsInstance(self.legs(matrix)[0], policy.Open)
+
+    def test_a_label_of_ours_beside_a_hosted_one(self):
+        text = workflow("${{ matrix.r }}").replace("    runs-on", f"    strategy: {{matrix: {{r: ['{OURS}'], include: [{{r: ubuntu-latest}}]}}}}\n    runs-on")
+        self.assertEqual([level for level, _, _ in found(check({"ci.yml": text}))], ["reject"])
 
 
 class Runners(unittest.TestCase):

@@ -19,6 +19,8 @@ runs-on: ${{ (github.repository_owner != 'piggygang' || github.event_name == 'pu
 
 A pull request from a fork gets GitHub's runner, and so does a copy of the repository under another owner, which has no RunsOn runner to wait for. The label may also set `volume` and `spot`.
 
+Compare the names, as the line does. `head.repo.fork` says that a repository is a fork of any other, so the policy takes it for unknown.
+
 The line covers no `merge_group`, `pull_request_review` or `pull_request_review_comment`. In a workflow with one of these events, give every job `ubuntu-24.04` alone.
 
 ## Exceptions
@@ -86,7 +88,7 @@ CodeQL's default setup and Dependabot's updates have no workflow file. Their run
 
 ## Change it
 
-Where GitHub's answer depends on something the files don't have, or on a rule this evaluator doesn't follow exactly, it takes every answer. Keep it so: an answer that is certain and wrong hides a job.
+Where GitHub's answer depends on something the files don't have, or on a rule this evaluator doesn't follow exactly, it takes every answer. Keep it so: an answer that is certain and wrong hides a job. The rules are in the source of [actions/runner](https://github.com/actions/runner): `src/Sdk/DTExpressions2/Expressions2` has the expressions, and `src/Sdk/WorkflowParser/Conversion` the matrices and the YAML.
 
 ```sh
 cd actions/runner-policy
