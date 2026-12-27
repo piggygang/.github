@@ -1,0 +1,313 @@
+"""The policy against workflows it must accept, reject or send to a review.
+
+    uv run --no-project --with pyyaml python -I test_policy.py
+
+Each file in fixtures/accept, reject and review is a workflow. Its `# expect:`
+lines say everything the policy finds in it: the level, the job, and words of
+the message. fixtures/called has the workflows that the others call.
+"""
+
+import contextlib
+import datetime
+import io
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import policy  # noqa: E402
+
+TODAY = datetime.date(2026, 12, 27)
+OURS = "runs-on=${{ github.run_id }}/runner=2cpu-linux-x64"
+CALLED = {f".github/workflows/{path.name}": path.read_text() for path in (HERE / "fixtures/called").glob("*.yml")}
+
+
+def no_network(repository, path, sha):
+    raise ValueError("not in this test")
+
+
+def check(files, config="", *, repository="piggygang/demo", private=False, get=no_network, today=TODAY):
+    files = {f".github/workflows/{name}" if "/" not in name else name: text for name, text in files.items()}
+    settings = policy.read_config(config, today)
+    return policy.check(files, settings, repository=repository, private=private, today=today, get=get)
+
+
+def found(report):
+    return [(finding.level, finding.job, finding.message) for finding in report.findings]
+
+
+def workflow(runs_on, on="{push: {branches: [main]}}", job="build"):
+    return f"on: {on}\njobs:\n  {job}:\n    runs-on: {runs_on}\n    steps: [{{run: 'true'}}]\n"
+
+
+class Fixtures(unittest.TestCase):
+    def test_every_fixture(self):
+        for folder in ("accept", "reject", "review"):
+            paths = sorted((HERE / "fixtures" / folder).glob("*.yml"))
+            self.assertTrue(paths, folder)
+            for path in paths:
+                with self.subTest(fixture=f"{folder}/{path.name}"):
+                    self.one(folder, path.name, path.read_text())
+
+    def one(self, folder, name, text):
+        expected = [line.removeprefix("# expect: ") for line in text.splitlines() if line.startswith("# expect: ")]
+        self.assertEqual(folder == "accept", not expected, "only an accepted fixture expects nothing")
+        if expected:
+            self.assertIn(folder, {line.split()[0] for line in expected})
+        # The fixture, and only the called workflows it needs: one that nothing
+        # calls is judged by itself.
+        needed = {path: body for path, body in CALLED.items() if name == "called.yml" and self.reaches(text, path)}
+        report = check({name: text, **needed})
+        self.assertTrue(report.uses or report.findings)
+        left = found(report)
+        for line in expected:
+            level, _, rest = line.partition(" ")
+            job, _, words = rest.partition(": ")
+            hits = [item for item in left if item[0] == level and item[1] == job.strip() and words in item[2]]
+            self.assertEqual(len(hits), 1, f"{line!r} in {left}")
+            left.remove(hits[0])
+        self.assertEqual(left, [], "found, and not expected")
+
+    @staticmethod
+    def reaches(text, path):
+        direct = [other for other in CALLED if f"./{other}" in text]
+        return path in direct or any(f"./{path}" in CALLED[other] for other in direct)
+
+
+class Exemptions(unittest.TestCase):
+    RELEASE = """
+        [[hosted]]
+        workflow = "release.yml"
+        jobs = ["ci/*", "publish"]
+        events = ["push"]
+        reason = "npm publishes from GitHub's runners only"
+    """
+    FILES = {
+        "ci.yml": "on: {workflow_call: }\njobs:\n  check: {runs-on: ubuntu-24.04}\n  lint: {runs-on: ubuntu-24.04}\n",
+        "release.yml": "on: {push: {tags: ['v*']}}\njobs:\n  ci: {uses: ./.github/workflows/ci.yml}\n"
+                       "  publish: {runs-on: ubuntu-24.04}\n",
+    }
+
+    def test_it_lets_through_the_jobs_it_names(self):
+        self.assertEqual(len(check(self.FILES).findings), 3)
+        report = check(self.FILES, self.RELEASE)
+        self.assertEqual(found(report), [])
+        self.assertEqual(len(report.waived), 3)
+
+    def test_it_lets_through_no_other_job_event_or_workflow(self):
+        extra = self.FILES | {"release.yml": self.FILES["release.yml"] + "  docs: {runs-on: ubuntu-24.04}\n"}
+        self.assertEqual([job for _, job, _ in found(check(extra, self.RELEASE))], ["docs"])
+        manual = {"release.yml": self.FILES["release.yml"].replace("push: {tags: ['v*']}", "schedule: [{cron: '0 4 * * 1'}]"),
+                  "ci.yml": self.FILES["ci.yml"]}
+        self.assertEqual({job for _, job, _ in found(check(manual, self.RELEASE)) if job}, {"ci/check", "ci/lint", "publish"})
+        other = {"nightly.yml" if name == "release.yml" else name: text for name, text in self.FILES.items()}
+        self.assertEqual({job for _, job, _ in found(check(other, self.RELEASE)) if job}, {"ci/check", "ci/lint", "publish"})
+
+    def test_one_that_lets_nothing_through_has_to_go(self):
+        moved = {"release.yml": workflow(OURS, on="{push: {tags: ['v*']}}", job="publish")}
+        messages = [message for _, _, message in found(check(moved, self.RELEASE))]
+        self.assertEqual(messages, ["[[hosted]] for release.yml ci/* lets nothing through: remove it",
+                                    "[[hosted]] for release.yml publish lets nothing through: remove it"])
+
+    def test_it_never_covers_a_fork_on_runs_on_or_an_unknown_runner(self):
+        config = '[[hosted]]\nworkflow = "ci.yml"\njobs = ["*"]\nreason = "all of it"\n'
+        jobs = f"on: pull_request\njobs:\n  fork: {{runs-on: '{OURS}'}}\n  unknown: {{runs-on: '${{{{ vars.X }}}}'}}\n" \
+               "  hosted: {runs-on: ubuntu-24.04}\n"
+        self.assertEqual({(level, job) for level, job, _ in found(check({"ci.yml": jobs}, config))},
+                         {("reject", "fork"), ("review", "unknown")})
+
+    def test_a_larger_runner_needs_a_line_with_its_reason(self):
+        files = {"ci.yml": workflow("runs-on=${{ github.run_id }}/runner=4cpu-linux-x64")}
+        self.assertEqual([level for level, _, _ in found(check(files))], ["review"])
+        self.assertEqual(found(check(files, '[[runner]]\nname = "4cpu-linux-x64"\nreason = "clippy, 180 s against 91"')), [])
+
+
+class Rollback(unittest.TestCase):
+    HOSTED = {"ci.yml": workflow("ubuntu-24.04", on="[push, pull_request]")}
+    BACK = {"ci.yml": workflow(OURS)}
+
+    @staticmethod
+    def until(day):
+        return f'[rollback]\nreason = "RunsOn starts no runner"\nuntil = {day}\n'
+
+    def test_it_lets_every_job_onto_githubs_runners_until_its_date(self):
+        self.assertTrue(check(self.HOSTED).findings)
+        for day in ("2026-12-27", "2027-01-10"):
+            self.assertEqual(found(check(self.HOSTED, self.until(day))), [], day)
+
+    def test_part_of_the_jobs_can_go_back(self):
+        both = self.HOSTED | {"other.yml": workflow(OURS)}
+        self.assertEqual(found(check(both, self.until("2026-12-30"))), [])
+
+    def test_it_ends(self):
+        [(level, _, message)] = [item for item in found(check(self.HOSTED, self.until("2026-12-26"))) if not item[1]]
+        self.assertEqual(level, "reject")
+        self.assertIn("ended on 2026-12-26", message)
+        self.assertIn("reject", [level for level, job, _ in found(check(self.HOSTED, self.until("2026-12-26"))) if job])
+
+    def test_it_can_not_be_made_to_last(self):
+        with self.assertRaisesRegex(policy.PolicyError, "more than 14 days"):
+            check(self.HOSTED, self.until("2027-01-11"))
+
+    def test_it_has_to_go_once_every_job_is_back(self):
+        self.assertIn("every job is back", found(check(self.BACK, self.until("2026-12-30")))[0][2])
+        # A release that is always on GitHub's runners doesn't keep it alive.
+        release = '[[hosted]]\nworkflow = "release.yml"\njobs = ["build"]\nreason = "npm"\n'
+        files = self.BACK | {"release.yml": workflow("ubuntu-24.04", on="{push: {tags: ['v*']}}")}
+        self.assertEqual(found(check(files, release)), [])
+        self.assertIn("every job is back", found(check(files, release + self.until("2026-12-30")))[0][2])
+
+    def test_a_fork_stays_off_runs_on(self):
+        files = self.HOSTED | {"pr.yml": workflow(OURS, on="pull_request")}
+        self.assertEqual([level for level, _, _ in found(check(files, self.until("2026-12-30")))], ["reject"])
+
+
+class ConfigFile(unittest.TestCase):
+    def test_what_it_does_not_understand_is_an_error(self):
+        for text in (
+            "hosted = 1",
+            "[hosted]\nworkflow = 'ci.yml'",
+            "[[hosts]]",
+            "[[hosted]]\nworkflow = 'ci.yml'\njobs = ['a']",  # no reason
+            "[[hosted]]\nworkflow = 'ci.yml'\njobs = ['a']\nreason = ''",
+            "[[hosted]]\nworkflow = 'ci.yml'\njobs = 'a'\nreason = 'b'",
+            "[[hosted]]\nworkflow = 'ci.yml'\njobs = [1]\nreason = 'b'",
+            "[[hosted]]\nworkflow = 'ci.yml'\njobs = ['a']\nreason = 'b'\nevent = ['push']",
+            "[[runner]]\nname = '64cpu-linux-x64'",
+            "[rollback]\nreason = 'a'",
+            "[rollback]\nreason = 'a'\nuntil = '2026-12-30'",
+            "[rollback]\nreason = 'a'\nuntil = 2026-12-30T00:00:00Z",
+            "not toml",
+        ):
+            with self.subTest(text=text), self.assertRaises(policy.PolicyError):
+                policy.read_config(text, TODAY)
+
+
+class Repositories(unittest.TestCase):
+    def test_a_private_one_runs_no_fork(self):
+        files = {"ci.yml": workflow(OURS, on="[pull_request, merge_group]")}
+        self.assertEqual(len(check(files).findings), 1)
+        self.assertEqual(found(check(files, private=True)), [])
+        hosted = {"ci.yml": workflow("ubuntu-24.04", on="merge_group")}
+        self.assertEqual(found(check(hosted)), [])
+        self.assertEqual(len(check(hosted, private=True).findings), 1)
+
+    def test_a_workflow_that_only_others_call_can_get_any_input(self):
+        text = "on: {workflow_call: {inputs: {runner: {default: 'ubuntu-latest'}}}}\n" \
+               "jobs:\n  a: {runs-on: '${{ inputs.runner }}'}\n  b: {runs-on: ubuntu-latest}\n"
+        self.assertEqual({(level, job) for level, job, _ in found(check({"shared.yml": text}))},
+                         {("review", "a"), ("reject", "b")})
+
+    def test_a_workflow_that_can_not_be_read(self):
+        for text in ("a: [", "jobs: {}", "on: push", "jobs: {a: {runs-on: ubuntu-latest}}", "- a"):
+            with self.subTest(text=text):
+                [(level, _, message)] = found(check({"ci.yml": text}))
+                self.assertEqual(level, "review")
+                self.assertIn("can't be read", message)
+
+    def test_a_called_workflow_of_another_repository(self):
+        sha = "a" * 40
+        asked = []
+
+        def get(repository, path, commit):
+            asked.append((repository, path, commit))
+            return {"outer": "on: workflow_call\njobs:\n  inner: {uses: ./.github/workflows/inner.yml}\n",
+                    "inner": "on: workflow_call\njobs:\n  build: {runs-on: ubuntu-latest}\n"}[Path(path).stem]
+
+        files = {"ci.yml": "on: {push: {branches: [main]}}\njobs:\n"
+                           f"  call: {{uses: someone/else/.github/workflows/outer.yml@{sha}}}\n",
+                 "inner.yml": workflow(OURS)}
+        report = check(files, get=get)
+        self.assertEqual([(level, job) for level, job, _ in found(report)], [("reject", "call/inner/build")])
+        self.assertEqual(asked, [("someone/else", ".github/workflows/outer.yml", sha),
+                                 ("someone/else", ".github/workflows/inner.yml", sha)])
+
+    def test_a_workflow_that_calls_itself_ends(self):
+        text = "on: [push, workflow_call]\njobs:\n  again: {uses: ./.github/workflows/ci.yml}\n"
+        self.assertIn("the calls go too deep", found(check({"ci.yml": text}))[0][2])
+
+
+class Expressions(unittest.TestCase):
+    CONTEXT = {
+        "github": policy.Open(event_name="push", run_id="1", event=policy.Open(pull_request=None)),
+        "matrix": {"os": "ubuntu-24.04", "node-version": 24, "list": ["a", "b"]},
+        "inputs": {"flag": policy.AnyOf([True, False])},
+    }
+
+    def test_values(self):
+        for text, values in {
+            "'it''s'": ["it's"],
+            "matrix.node-version == '24'": [True],
+            "matrix['OS'] == 'UBUNTU-24.04'": [True],
+            "matrix.none": [None],
+            "matrix.list[1]": ["b"],
+            "github.event.pull_request.head.repo.fork": [None],
+            "github.sha": [policy.UNKNOWN],
+            "null == ''": [True],
+            "true && 'a' || 'b'": ["a"],
+            "!true || 0 || 'c'": ["c"],
+            "1 < 2 && (3 >= 3)": [True],
+            "github.sha == 'x' && 'a' || 'b'": ["a", "b"],
+            "inputs.flag && 'a' || 'b'": ["a", "b"],
+            "github.sha && 'a'": [policy.UNKNOWN, "a"],
+            "format('{0}-{{1}}-{1}', 'a', 2)": ["a-{1}-2"],
+            "contains(fromJSON('[\"A\"]'), 'a')": [True],
+            "startsWith('Runs-on', 'runs') && endsWith('abc', 'BC')": [True],
+            "join(matrix.list, '+')": ["a+b"],
+            "hashFiles('a')": [policy.UNKNOWN],
+            "newer('a')": [policy.UNKNOWN],
+        }.items():
+            with self.subTest(text=text):
+                self.assertEqual(policy.resolve(f"${{{{ {text} }}}}", self.CONTEXT), values)
+
+    def test_text_around_an_expression(self):
+        self.assertEqual(policy.resolve("a-${{ '}}' }}-${{ github.sha }}", self.CONTEXT), ["a-}}-<unknown>"])
+
+    def test_too_many_values_are_unknown_and_not_dropped(self):
+        many = {"inputs": {"n": policy.AnyOf(map(str, range(200)))}}
+        self.assertEqual(policy.resolve("${{ inputs.n }}-${{ inputs.n }}", many), [policy.UNKNOWN])
+
+
+class Command(unittest.TestCase):
+    def run_in(self, files, *arguments, repository="piggygang/demo", actions=True):
+        with tempfile.TemporaryDirectory() as root:
+            for name, text in files.items():
+                path = Path(root, name)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"} if actions else {}):
+                code = policy.main(["--repository", repository, "--root", root, *arguments])
+        return code, out.getvalue()
+
+    def test_exit_codes(self):
+        ci = ".github/workflows/ci.yml"
+        self.assertEqual(self.run_in({ci: workflow(OURS)})[0], 0)
+        self.assertEqual(self.run_in({ci: workflow("ubuntu-24.04")})[0], 1)
+        self.assertEqual(self.run_in({ci: workflow(OURS), policy.CONFIG: "x = 1"})[0], 2)
+
+    def test_a_copy_under_another_owner_is_left_alone(self):
+        code, out = self.run_in({".github/workflows/ci.yml": workflow("ubuntu-24.04")}, repository="someone/demo")
+        self.assertEqual(code, 0)
+        self.assertIn("under another owner", out)
+
+    def test_an_annotation_is_on_the_jobs_line(self):
+        _, out = self.run_in({".github/workflows/ci.yml": workflow("ubuntu-24.04")})
+        self.assertIn("::error file=.github/workflows/ci.yml,line=3,title=Runner rejected::build: on push (branch): ", out)
+
+    def test_a_pull_request_can_not_write_a_command_into_the_log(self):
+        text = 'on: {push: {branches: [main]}}\njobs:\n  "a\\n::add-mask::b":\n    runs-on: "\\n::stop-commands::x\\r%0A"\n'
+        _, out = self.run_in({".github/workflows/ci.yml": text})
+        commands = [line for line in out.splitlines() if line.lstrip().startswith("::")]
+        self.assertEqual(len(commands), 1)
+        self.assertTrue(commands[0].startswith("::error file="))
+        self.assertIn("%250A", commands[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

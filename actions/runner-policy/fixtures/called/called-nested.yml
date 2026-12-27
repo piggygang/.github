@@ -1,0 +1,4 @@
+on: workflow_call
+jobs:
+  inner:
+    uses: ./.github/workflows/called-hosted-default.yml

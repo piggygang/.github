@@ -1,0 +1,27 @@
+# A hosted label in an axis, in `include`, and in JSON.
+# expect: reject axis: ubuntu-24.04 is a GitHub-hosted runner
+# expect: reject include: ubuntu-latest is a GitHub-hosted runner
+# expect: reject json: macos-15 is a GitHub-hosted runner
+on:
+  push:
+    branches: [main]
+jobs:
+  axis:
+    strategy: {matrix: {os: ["runs-on=${{ github.run_id }}/runner=2cpu-linux-x64", ubuntu-24.04]}}
+    runs-on: ${{ matrix.os }}
+    steps: [{run: "true"}]
+  include:
+    strategy:
+      matrix:
+        leg: [ours]
+        include:
+          - leg: ours
+            runner: runs-on=${{ github.run_id }}/runner=2cpu-linux-x64
+          - leg: extra
+    runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
+    steps: [{run: "true"}]
+  json:
+    strategy:
+      matrix: ${{ fromJSON('{"os":["macos-15"]}') }}
+    runs-on: ${{ matrix.os }}
+    steps: [{run: "true"}]

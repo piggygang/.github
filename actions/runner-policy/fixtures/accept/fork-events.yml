@@ -1,0 +1,6 @@
+# These events can run a fork's code, so their jobs are on GitHub's runners.
+on: [merge_group, pull_request_review, pull_request_review_comment]
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps: [{run: "true"}]

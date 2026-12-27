@@ -1,0 +1,14 @@
+# RunsOn without asking whose code it is.
+# expect: reject check: on pull_request (fork): runs-on=<run id>/runner=2cpu-linux-x64: a fork's code would run on RunsOn
+# expect: reject queue: on merge_group: runs-on=<run id>/runner=2cpu-linux-x64: a fork's code would run on RunsOn
+on: [pull_request, merge_group]
+jobs:
+  check:
+    if: github.event_name == 'pull_request'
+    runs-on: runs-on=${{ github.run_id }}/runner=2cpu-linux-x64
+    steps: [{run: "true"}]
+  # The fork check doesn't cover a merge queue.
+  queue:
+    if: github.event_name == 'merge_group'
+    runs-on: ${{ (github.repository_owner != 'piggygang' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-24.04' || format('runs-on={0}/runner=2cpu-linux-x64', github.run_id) }}
+    steps: [{run: "true"}]

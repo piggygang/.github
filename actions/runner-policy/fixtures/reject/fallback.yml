@@ -1,0 +1,10 @@
+# What decides is unknown, but one of the answers is a hosted label.
+# expect: reject build: ubuntu-latest is a GitHub-hosted runner
+# expect: review build: <unknown>: it can't be worked out from the workflow files
+on:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    steps: [{run: "true"}]

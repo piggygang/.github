@@ -1,0 +1,13 @@
+# A manual run can pick only what `options` lists.
+on:
+  workflow_dispatch:
+    inputs:
+      disk:
+        type: choice
+        options: [30gb, 60gb]
+      on-demand:
+        type: boolean
+jobs:
+  build:
+    runs-on: runs-on=${{ github.run_id }}/runner=2cpu-linux-x64/volume=${{ inputs.disk }}${{ inputs.on-demand && '/spot=false' || '' }}
+    steps: [{run: "true"}]

@@ -1,0 +1,12 @@
+# The line every job takes: RunsOn for our code, GitHub's runner for a fork's.
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  plain:
+    runs-on: ${{ (github.repository_owner != 'piggygang' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-24.04' || format('runs-on={0}/runner=2cpu-linux-x64', github.run_id) }}
+    steps: [{run: "true"}]
+  on-demand-on-main:
+    runs-on: ${{ (github.repository_owner != 'piggygang' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || format('runs-on={0}/runner=2cpu-linux-x64/volume=60gb{1}', github.run_id, github.event_name == 'push' && '/spot=false' || '') }}
+    steps: [{run: "true"}]
