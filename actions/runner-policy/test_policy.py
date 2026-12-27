@@ -159,6 +159,17 @@ class Rollback(unittest.TestCase):
                 self.assertEqual([level for level, _, _ in found(check(files, get=lambda *_: moved))], ["reject"])
                 self.assertEqual(found(check(files, self.until("2026-12-30"), get=lambda *_: moved)), [])
 
+    def test_a_copy_leaves_the_workflows_it_calls_where_they_were(self):
+        call = "on: %s\njobs:\n  %s: {uses: ./.github/workflows/%s.yml}\n"
+        files = {"ci.yml": call % ("{push: {branches: [main]}}", "ci", "copy"),
+                 "copy.yml": call % ("workflow_call", "test", "nested") + "  build: {runs-on: ubuntu-24.04}\n"}
+        for runner, kinds in ((OURS, {"ci/build": "github", "ci/test/build": "runs-on"}),
+                              ("ubuntu-24.04", {"ci/build": "github", "ci/test/build": "github"})):
+            with self.subTest(runner=runner):
+                report = check(files | {"nested.yml": workflow(runner, on="workflow_call")}, self.until("2026-12-30"))
+                self.assertEqual(found(report), [])
+                self.assertEqual({use.job: use.target.kind for use in report.uses if use.job.startswith("ci/")}, kinds)
+
     def test_it_ends(self):
         [(level, _, message)] = [item for item in found(check(self.HOSTED, self.until("2026-12-26"))) if not item[1]]
         self.assertEqual(level, "reject")
@@ -267,6 +278,20 @@ class Repositories(unittest.TestCase):
         self.assertEqual([(level, job) for level, job, _ in found(report)], [("reject", "call/inner/build")])
         self.assertEqual(asked, [("someone/else", ".github/workflows/outer.yml", sha),
                                  ("someone/else", ".github/workflows/inner.yml", sha)])
+
+    def test_a_called_workflow_is_asked_for_once(self):
+        path, sha = ".github/workflows/shared.yml", "a" * 40
+        files = {"ci.yml": "on: {push: {branches: [main]}, workflow_dispatch: {}}\njobs:\n"
+                           f"  one: {{strategy: {{matrix: {{n: [1, 2, 3]}}}}, uses: someone/else/{path}@{sha}}}\n"
+                           f"  two: {{uses: someone/else/{path}@{sha}}}\n  three: {{uses: someone/else/{path}@{'b' * 40}}}\n"}
+        for answer, level in (({"return_value": workflow("ubuntu-latest", on="workflow_call")}, "reject"),
+                              ({"side_effect": ValueError("GitHub didn't give it")}, "review")):
+            with self.subTest(level=level):
+                get = mock.Mock(**answer)
+                self.assertEqual({(level, job.split("/")[0]) for level, job, _ in found(check(files, get=get))},
+                                 {(level, "one"), (level, "two"), (level, "three")})
+                self.assertEqual(get.call_args_list, [mock.call("someone/else", path, sha),
+                                                      mock.call("someone/else", path, "b" * 40)])
 
     def test_a_called_workflows_path_is_asked_for_as_it_is(self):
         with mock.patch("urllib.request.urlopen", side_effect=OSError("no network")) as opened, self.assertRaises(ValueError):

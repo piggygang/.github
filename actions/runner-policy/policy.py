@@ -792,12 +792,26 @@ class Reader:
 
     def __init__(self, files: dict[str, str], runners: tuple[str, ...], get=fetch):
         self.files, self.runners, self.get = files, runners, get
+        self.given: dict[tuple[str, str, str], str | ValueError] = {}
+
+    def text(self, repository: str, path: str, sha: str) -> str:
+        """A called workflow's text. Every event and matrix leg needs it, and a commit doesn't change: ask once."""
+        where = (repository, path, sha)
+        if where not in self.given:
+            try:
+                self.given[where] = self.get(*where)
+            except ValueError as err:
+                # Its first use fails the check, so asking again can't help.
+                self.given[where] = err
+        if isinstance(given := self.given[where], ValueError):
+            raise ValueError(str(given))
+        return given
 
     def called(self, uses: str, source: tuple[str, str] | None) -> tuple[dict, tuple[str, str] | None]:
         """A called workflow and where its own ./ calls are read from."""
         if local := LOCAL_CALL.fullmatch(uses):
             if source:
-                return load_workflow(self.get(source[0], local[1], source[1])), source
+                return load_workflow(self.text(source[0], local[1], source[1])), source
             if local[1] not in self.files:
                 raise ValueError("no such file")
             return load_workflow(self.files[local[1]]), None
@@ -806,7 +820,7 @@ class Reader:
             raise ValueError("it isn't the path of a workflow")
         if not re.fullmatch(r"[0-9a-f]{40}", remote[3]):
             raise ValueError(f"@{remote[3]} can move after this check: pin a full commit SHA")
-        return load_workflow(self.get(remote[1], remote[2], remote[3])), (remote[1], remote[3])
+        return load_workflow(self.text(remote[1], remote[2], remote[3])), (remote[1], remote[3])
 
     def uses(self, path: str, doc: dict, scenario: Scenario, inputs: dict, *, prefix: str = "",
              source: tuple[str, str] | None = None, depth: int = 0) -> list[Use]:
