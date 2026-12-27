@@ -11,6 +11,7 @@ import contextlib
 import datetime
 import io
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -31,10 +32,10 @@ def no_network(repository, path, sha):
     raise ValueError("not in this test")
 
 
-def check(files, config="", *, repository="piggygang/demo", private=False, get=no_network, today=TODAY, tag=False):
+def check(files, config="", *, repository="piggygang/demo", get=no_network, today=TODAY, tag=False):
     files = {f".github/workflows/{name}" if "/" not in name else name: text for name, text in files.items()}
     settings = policy.read_config(config, today)
-    return policy.check(files, settings, repository=repository, private=private, today=today, tag=tag, get=get)
+    return policy.check(files, settings, repository=repository, today=today, tag=tag, get=get)
 
 
 def found(report):
@@ -194,18 +195,18 @@ class ConfigFile(unittest.TestCase):
 
 
 class Repositories(unittest.TestCase):
-    def test_a_private_one_runs_no_forks_pull_request(self):
-        files = {"ci.yml": workflow(OURS, on="pull_request")}
-        self.assertEqual(len(check(files).findings), 1)
-        self.assertEqual(found(check(files, private=True)), [])
-
-    def test_a_merge_queue_is_on_githubs_runners_everywhere(self):
-        for private in (True, False):
-            with self.subTest(private=private):
-                self.assertEqual(found(check({"ci.yml": workflow("ubuntu-24.04", on="merge_group")}, private=private)), [])
-                [(level, _, message)] = found(check({"ci.yml": workflow(OURS, on="merge_group")}, private=private))
+    def test_the_events_that_can_have_a_forks_code_are_on_githubs_runners(self):
+        for event in policy.FORK_EVENTS:
+            with self.subTest(event=event):
+                self.assertEqual(found(check({"ci.yml": workflow("ubuntu-24.04", on=event)})), [])
+                [(level, _, message)] = found(check({"ci.yml": workflow(OURS, on=event)}))
                 self.assertEqual(level, "reject")
                 self.assertIn("a fork's code would run on RunsOn", message)
+
+    def test_an_event_is_the_same_in_capitals(self):
+        [(level, _, message)] = found(check({"ci.yml": workflow(OURS, on="Pull_Request_Target")}))
+        self.assertEqual(level, "reject")
+        self.assertIn("with this repository's secrets", message)
 
     def test_a_workflow_that_only_others_call_can_get_any_input(self):
         text = "on: {workflow_call: {inputs: {runner: {default: 'ubuntu-latest'}}}}\n" \
@@ -213,8 +214,24 @@ class Repositories(unittest.TestCase):
         self.assertEqual({(level, job) for level, job, _ in found(check({"shared.yml": text}))},
                          {("review", "a"), ("reject", "b")})
 
+    def test_a_workflow_that_only_others_call_does_not_know_who(self):
+        text = "on: workflow_call\njobs:\n  a: {if: \"github.repository != 'piggygang/library'\", runs-on: ubuntu-latest}\n"
+        self.assertEqual([(level, job) for level, job, _ in found(check({"shared.yml": text}, repository="piggygang/library"))],
+                         [("reject", "a")])
+        # It is one of ours, though, so the line for a new job is fine there.
+        line = (HERE / "fixtures/accept/fork-check.yml").read_text().split("runs-on: ")[1].splitlines()[0]
+        self.assertEqual(found(check({"shared.yml": workflow(line, on="workflow_call")})), [])
+
+    def test_an_inputs_name_and_type_are_what_the_called_workflow_gets(self):
+        called = "on: {workflow_call: {inputs: {runner: {type: string, default: '%s'}, big: {type: string}}}}\njobs:\n" \
+                 "  a: {runs-on: '${{ inputs.runner }}'}\n  b: {if: \"inputs.big == 'true'\", runs-on: ubuntu-latest}\n" % OURS
+        caller = "on: {push: {branches: [main]}}\njobs:\n" \
+                 "  call: {uses: ./.github/workflows/shared.yml, with: {Runner: ubuntu-latest, big: true}}\n"
+        self.assertEqual({job for _, job, _ in found(check({"ci.yml": caller, "shared.yml": called}))}, {"call/a", "call/b"})
+
     def test_a_workflow_that_can_not_be_read(self):
-        for text in ("a: [", "jobs: {}", "on: push", "jobs: {a: {runs-on: ubuntu-latest}}", "- a"):
+        for text in ("a: [", "jobs: {}", "on: push", "jobs: {a: {runs-on: ubuntu-latest}}", "- a",
+                     "on: push\njobs: {a: {runs-on: x, Runs-On: y}}", "on: push\njobs: {a: {runs-on: !!str x}}"):
             with self.subTest(text=text):
                 [(level, _, message)] = found(check({"ci.yml": text}))
                 self.assertEqual(level, "review")
@@ -275,12 +292,61 @@ class Expressions(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(policy.resolve(f"${{{{ {text} }}}}", self.CONTEXT), values)
 
+    def test_no_certain_answer_where_github_can_have_another(self):
+        """A condition that is false here and true on GitHub hides its job."""
+        head = "github.event.pull_request.head.repo"
+        for condition in (
+            "'1_0' != 10", "'inf' != fromJSON('1e999')", "'nan' == 'x' || '\u0661' != 1", "'0xffffffff' != 4294967295",
+            "'\u00df' != 'ss'", "!contains('\u00df', 'ss')", "!startsWith(fromJSON('[1]'), 'Array')",
+            "format('{0}', 1e20) != '100000000000000000000'", "toJSON(1) != '1.0'", "github.run_id > 1",
+            "!contains(github.run_id, 'x')", f"{head}.full_name != 'someone-else/fork'", f"{head}.full_name != '<fork>/repository'",
+            f"{head}.full_name == 'someone/else'", "github.run_id == '1'",
+            f"!startsWith({head}.full_name, '<')",
+        ):
+            with self.subTest(condition=condition):
+                text = f'on: pull_request\njobs:\n  a:\n    if: "{condition}"\n    runs-on: {OURS}\n'
+                self.assertEqual([level for level, _, _ in found(check({"ci.yml": text}))], ["reject"])
+
+    def test_a_plain_scalar_is_what_it_is_to_github(self):
+        doc = policy.load_workflow("on: push\njobs: {a: [1_0, 010, 1:30, 0o17, 0x1F, 1e3, .5, 2026-12-27, yes, ~, .INF, 1.10]}")
+        self.assertEqual(doc["jobs"]["a"], ["1_0", 10, "1:30", 15, 31, 1000.0, 0.5, "2026-12-27", "yes", None, float("inf"), 1.1])
+
     def test_text_around_an_expression(self):
         self.assertEqual(policy.resolve("a-${{ '}}' }}-${{ github.sha }}", self.CONTEXT), ["a-}}-<unknown>"])
 
     def test_too_many_values_are_unknown_and_not_dropped(self):
         many = {"inputs": {"n": policy.AnyOf(map(str, range(200)))}}
         self.assertEqual(policy.resolve("${{ inputs.n }}-${{ inputs.n }}", many), [policy.UNKNOWN])
+
+
+class Runners(unittest.TestCase):
+    FORKS = "github.event.pull_request.head.repo.full_name != github.repository"
+
+    def test_several_labels_are_a_self_hosted_runner(self):
+        text = f'on: pull_request\njobs:\n  a: {{if: "{self.FORKS}", runs-on: [self-hosted, ubuntu-24.04]}}\n'
+        self.assertEqual([level for level, _, _ in found(check({"ci.yml": text}))], ["review"])
+
+    def test_an_unknown_exclusion_takes_no_leg_out(self):
+        text = f"""on: pull_request
+jobs:
+  a:
+    if: {self.FORKS}
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, "${{{{ needs.prepare.outputs.runner }}}}"]
+        exclude: [{{runner: "${{{{ vars.EXCLUDED }}}}"}}, {{other: ~}}]
+    runs-on: ${{{{ matrix.runner }}}}
+"""
+        [(level, _, message)] = found(check({"ci.yml": text}))
+        self.assertEqual(level, "review")
+        self.assertIn("<unknown>", message)
+
+    def test_a_workflow_can_not_write_the_run_id_itself(self):
+        for text in ("<run id>", policy.RUN_ID.replace(policy._MARK, " 0123456789abcdef"), "1"):
+            with self.subTest(text=text):
+                [(level, _, message)] = found(check({"ci.yml": workflow(f"runs-on={text}/runner=2cpu-linux-x64")}))
+                self.assertEqual(level, "review")
+                self.assertIn("starts with runs-on=${{ github.run_id }}", message)
 
 
 class Command(unittest.TestCase):
@@ -301,6 +367,20 @@ class Command(unittest.TestCase):
         self.assertEqual(self.run_in({ci: workflow("ubuntu-24.04")})[0], 1)
         self.assertEqual(self.run_in({ci: workflow(OURS), policy.CONFIG: "x = 1"})[0], 2)
 
+    def test_a_symbolic_link_is_not_followed(self):
+        for link in (".github", ".github/workflows", ".github/workflows/ci.yml", policy.CONFIG):
+            with self.subTest(link=link), tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as outside:
+                folder = Path(root, ".github/workflows")
+                folder.mkdir(parents=True)
+                (folder / "ci.yml").write_text(workflow(OURS))
+                Path(root, policy.CONFIG).write_text("")
+                shutil.move(Path(root, link), Path(outside, "target"))
+                Path(root, link).symlink_to(Path(outside, "target"))
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(policy.main(["--repository", "piggygang/demo", "--root", root]), 2)
+                self.assertIn("is a symbolic link, or in one", out.getvalue())
+
     def test_a_tag_is_told_apart_by_its_option(self):
         ended = '[rollback]\nreason = "RunsOn starts no runner"\nuntil = 2026-12-01\n'
         files = {".github/workflows/ci.yml": workflow("ubuntu-24.04"), policy.CONFIG: ended}
@@ -317,12 +397,14 @@ class Command(unittest.TestCase):
         self.assertIn("::error file=.github/workflows/ci.yml,line=3,title=Runner rejected::build: on push (branch): ", out)
 
     def test_a_pull_request_can_not_write_a_command_into_the_log(self):
-        text = 'on: {push: {branches: [main]}}\njobs:\n  "a\\n::add-mask::b":\n    runs-on: "\\n::stop-commands::x\\r%0A"\n'
+        text = 'on: {push: {branches: [main]}, "x\\n::stop-commands::y": }\njobs:\n  "a\\n::add-mask::b":\n' \
+               '    runs-on: "\\n::stop-commands::x\\r%0A##[add-mask]e"\n'
         _, out = self.run_in({".github/workflows/ci.yml": text})
         commands = [line for line in out.splitlines() if line.lstrip().startswith("::")]
         self.assertEqual(len(commands), 1)
         self.assertTrue(commands[0].startswith("::error file="))
         self.assertIn("%250A", commands[0])
+        self.assertNotIn("##[", out)
 
 
 if __name__ == "__main__":

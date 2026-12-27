@@ -5,7 +5,7 @@ Fails a pull request when a job in the repository's workflows can get a runner i
 | Whose code runs | Runner |
 | --- | --- |
 | Ours: a push, a tag, a schedule, a manual run, a pull request from a branch of the repository | [RunsOn](https://runs-on.com), on a runner the policy names. A GitHub-hosted label is **rejected**. |
-| A fork's: its pull request in a public repository, and `merge_group`, `pull_request_review` and `pull_request_review_comment` in any | GitHub's. A RunsOn label is **rejected**. |
+| A fork's: its pull request, and any `merge_group`, `pull_request_review` or `pull_request_review_comment`. In a private repository too, so that nothing depends on its settings | GitHub's. A RunsOn label is **rejected**. |
 | Either, on `pull_request_target` or `workflow_run` | None. The events are **rejected**: they give a fork's code the repository's secrets. |
 | Not known: a job's output, a `vars` variable, a runner group, `self-hosted`, any other label, a called workflow at a branch or a tag | It **needs a review**, and fails until the workflow says what it means. |
 
@@ -18,6 +18,8 @@ runs-on: ${{ (github.repository_owner != 'piggygang' || github.event_name == 'pu
 ```
 
 A pull request from a fork gets GitHub's runner, and so does a copy of the repository under another owner, which has no RunsOn runner to wait for. The label may also set `volume` and `spot`.
+
+The line covers no `merge_group`, `pull_request_review` or `pull_request_review_comment`. In a workflow with one of these events, give every job `ubuntu-24.04` alone.
 
 ## Exceptions
 
@@ -65,15 +67,26 @@ As a step of a job that already runs on every pull request, right after its chec
 - uses: piggygang/.github/actions/runner-policy@<full commit SHA>
 ```
 
-It reads only the checkout, and asks GitHub for a called workflow of another repository when there is one. In a copy of the repository under another owner it does nothing.
+The job's image needs Python 3.11 or later with PyYAML as `/usr/bin/python3`. Ubuntu 24.04 has it, GitHub's and RunsOn's. Ubuntu 22.04 doesn't, and the step fails there.
+
+It reads only the checkout, follows no symbolic link in it, and asks GitHub for a called workflow of another repository when there is one. In a copy of the repository under another owner it does nothing.
 
 ## What it can't do
 
 **It stops a merge, not a job.** The other jobs of a run start next to it, on whatever runner they name. So the job it's a step of has to be a required check on `main`.
 
+**It finds a mistake, not a pull request that takes it out.** A pull request runs its own workflows, so one that removes the step, or gives itself an exception, still passes. Read every change under `.github/` before you approve it. That review is also what keeps a fork off RunsOn: a fork can rewrite its `runs-on`.
+
+**It covers the calls that a repository makes, not those that others make to it.** It follows a called workflow with the caller's event and inputs, so each caller needs the policy too. For a workflow that nothing in its own repository calls, it tries a push and a pull request of a caller it doesn't know, to find a mistake early.
+
+**It can't read a workflow in another private repository.** GitHub lets a job call one that is shared, but the job's token can't read the file. The call needs a review, and fails until the workflow is in a repository the token can read.
+
+
 CodeQL's default setup and Dependabot's updates have no workflow file. Their runners are repository settings.
 
 ## Change it
+
+Where GitHub's answer depends on something the files don't have, or on a rule this evaluator doesn't follow exactly, it takes every answer. Keep it so: an answer that is certain and wrong hides a job.
 
 ```sh
 cd actions/runner-policy

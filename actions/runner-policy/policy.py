@@ -15,7 +15,7 @@ the rules, the file's format and the rollback.
 
 Exit 0: every job has a runner it may have. 1: a job is rejected or needs a
 review. 2: the policy could not be applied. Needs Python 3.11 and PyYAML, which
-GitHub's and RunsOn's Ubuntu images have.
+GitHub's and RunsOn's Ubuntu 24.04 images have.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ import json
 import math
 import os
 import re
+import secrets
 import sys
 import tomllib
 import urllib.error
@@ -49,8 +50,7 @@ ROLLBACK_MAX_DAYS = 14
 # can write.
 FORBIDDEN_EVENTS = ("pull_request_target", "workflow_run")
 # Events that can run a fork's code, and whose payload the fork check in
-# `runs-on` doesn't cover. Their jobs are on GitHub's runners in a private
-# repository too, so that it can be made public.
+# `runs-on` doesn't cover.
 FORK_EVENTS = ("merge_group", "pull_request_review", "pull_request_review_comment")
 
 MAX_VALUES = 256
@@ -62,24 +62,42 @@ class PolicyError(Exception):
 
 
 # ---------------------------------------------------------------------------
-# YAML. GitHub reads `on`, `yes` and `no` as text; PyYAML reads them as
-# booleans unless told otherwise.
+# YAML. A plain scalar is what it is to GitHub, which follows YAML 1.2. PyYAML
+# follows 1.1, where `on` is true, 010 is 8, and 1_0 and 1:30 are numbers.
 
 
 class _Loader(yaml.SafeLoader):
-    pass
+    yaml_implicit_resolvers = {}
+
+    def construct_mapping(self, node, deep=False):
+        names = [key.value.upper() for key, _ in node.value if isinstance(key, yaml.ScalarNode)]
+        if twice := sorted({name for name in names if names.count(name) > 1}):
+            raise yaml.YAMLError(f"{', '.join(twice)}: there twice, on line {node.start_mark.line + 1} or below it")
+        return super().construct_mapping(node, deep)
+
+    def construct_number(self, node):
+        text = self.construct_scalar(node)
+        if text[:2] in ("0x", "0o"):
+            return int(text[2:], 16 if text[1] == "x" else 8)
+        return int(text) if re.fullmatch(r"[-+]?[0-9]+", text) else float(re.sub(r"\.(?=[inIN])", "", text))
 
 
-_BOOL = "tag:yaml.org,2002:bool"
-_Loader.yaml_implicit_resolvers = {
-    first: [pair for pair in pairs if pair[0] != _BOOL]
-    for first, pairs in yaml.SafeLoader.yaml_implicit_resolvers.items()
-}
-_Loader.add_implicit_resolver(_BOOL, re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"), list("tTfF"))
+for _name, _pattern, _first in (
+    ("null", r"(?:~|null|Null|NULL|)\Z", ["~", "n", "N", ""]),
+    ("bool", r"(?:true|True|TRUE|false|False|FALSE)\Z", list("tTfF")),
+    ("int", r"(?:[-+]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+)\Z", list("-+0123456789")),
+    ("float", r"(?:[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?"
+              r"|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))\Z", list("-+.0123456789")),
+):
+    _Loader.add_implicit_resolver(f"tag:yaml.org,2002:{_name}", re.compile(_pattern), _first)
+for _name in ("int", "float"):
+    _Loader.add_constructor(f"tag:yaml.org,2002:{_name}", _Loader.construct_number)
 
 
 def load_workflow(text: str) -> dict:
     try:
+        if any(getattr(event, "tag", None) for event in yaml.parse(text, Loader=_Loader)):
+            raise ValueError("it gives a value a YAML tag, which can make it another value")
         doc = yaml.load(text, Loader=_Loader)
     except yaml.YAMLError as err:
         raise ValueError(f"not valid YAML: {' '.join(str(err).split())}") from err
@@ -110,6 +128,15 @@ class _Unknown:
 UNKNOWN = _Unknown()
 UNKNOWN_TEXT = "<unknown>"  # an unknown value inside a longer text
 
+# Text that is only known on GitHub, but not just any text: a label has to have
+# this run's id, and a fork isn't a repository of ours. Each run of the policy
+# makes the marks anew, so no workflow can have one in it.
+_MARK = f" {secrets.token_hex(8)}"
+RUN_ID = f"<run id{_MARK}>"
+FORK_OWNER = f"<fork{_MARK}>"
+FORK = f"{FORK_OWNER}/repository"
+CALLER = f"{OWNER}/<caller{_MARK}>"  # a repository of ours that calls a workflow of this one
+
 
 class Open(dict):
     """A context known in part: a key it doesn't have is unknown, not null."""
@@ -119,14 +146,18 @@ class AnyOf(list):
     """A context entry with several possible values."""
 
 
-def is_unknown(value) -> bool:
+def is_unknown(value, text: str = UNKNOWN_TEXT) -> bool:
     if value is UNKNOWN:
         return True
     if isinstance(value, str):
-        return UNKNOWN_TEXT in value
+        return text in value
     if isinstance(value, dict):
-        return any(is_unknown(item) for item in value.values())
-    return isinstance(value, list) and any(is_unknown(item) for item in value)
+        return any(is_unknown(item, text) for item in value.values())
+    return isinstance(value, list) and any(is_unknown(item, text) for item in value)
+
+
+def has_mark(value) -> bool:
+    return is_unknown(value, _MARK)
 
 
 def _distinct(values) -> list:
@@ -212,7 +243,7 @@ class _Expression:
         if kind == "text":
             return ("value", text[1:-1].replace("''", "'"))
         if kind == "number":
-            return ("value", float(int(text, 16)) if text.startswith("0x") else float(text))
+            return ("value", _number(text))
         if text == "(":
             tree = self._binary(0)
             self._take(")")
@@ -274,14 +305,15 @@ def _entry(value) -> list:
 
 
 def _member(base, key) -> list:
-    if base is UNKNOWN or key is UNKNOWN or key == "*":
+    if base is UNKNOWN or is_unknown(key) or has_mark(key) or key == "*":
         return [UNKNOWN]
     if isinstance(base, dict):
-        for name, value in base.items():
-            if str(name).casefold() == as_text(key).casefold():
-                return _entry(value)
-        return [UNKNOWN if isinstance(base, Open) else None]
-    if isinstance(base, list) and isinstance(key, float) and 0 <= key < len(base):
+        same = {name: _compare("==", as_text(name), as_text(key)) for name in base}
+        for name, answers in same.items():
+            if answers == [True]:
+                return _entry(base[name])
+        return [UNKNOWN if isinstance(base, Open) or any(True in answers for answers in same.values()) else None]
+    if isinstance(base, list) and isinstance(key, (int, float)) and 0 <= key < len(base):
         return [base[int(key)]]
     return [None]
 
@@ -292,27 +324,51 @@ def truthy(value) -> bool:
     return value not in (None, False, 0, "") or isinstance(value, (dict, list))
 
 
-def _number(value) -> float:
-    if value is None or value == "":
+def _number(value):
+    """What GitHub makes of a value it needs a number for. Python's float()
+    takes more: 1_0, inf and the digits of every script."""
+    if value is None:
         return 0.0
     if isinstance(value, (bool, int, float)):
         return float(value)
-    try:
-        return float(int(value, 16)) if str(value).startswith("0x") else float(value)
-    except (TypeError, ValueError):
+    if not isinstance(value, str):
         return math.nan
+    text = value.strip()
+    if re.fullmatch(r"[-+]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?", text):
+        return float(text)
+    if re.fullmatch(r"0x[0-9a-fA-F]+|0o[0-7]+", text):  # 32 bits, and what is over comes out negative
+        number = int(text[2:], 16 if text[1] == "x" else 8)
+        return float(number) if number < 2**31 else UNKNOWN
+    return {"": 0.0, "Infinity": math.inf, "-Infinity": -math.inf}.get(text, math.nan)
+
+
+def _apart(a: str, b: str) -> bool:
+    """Whether one is a fork's name or owner, and the other is ours."""
+    return any(one in (FORK, FORK_OWNER) and other.lower().split("/")[0] == OWNER for one, other in ((a, b), (b, a)))
 
 
 def _compare(operator: str, a, b) -> list[bool]:
+    """The answers GitHub can give: one when that is certain, else both."""
+    either = [True, False]
     if is_unknown(a) or is_unknown(b):
-        return [True, False]
+        return either
     if isinstance(a, (dict, list)) or isinstance(b, (dict, list)):
-        equal = a is b
-        return [{"==": equal, "!=": not equal}.get(operator, False)]
-    if isinstance(a, str) and isinstance(b, str):  # GitHub ignores case
-        a, b = a.casefold(), b.casefold()
+        return either if type(a) is type(b) else [operator == "!="]
+    if isinstance(a, str) and isinstance(b, str):
+        if a != b:
+            if operator in ("==", "!=") and _apart(a, b):
+                return [operator == "!="]
+            # GitHub ignores case, and .NET's rules for that aren't Python's
+            # past ASCII.
+            if has_mark(a) or has_mark(b) or not (a + b).isascii():
+                return either
+            a, b = a.upper(), b.upper()
     elif type(a) is not type(b) or not isinstance(a, bool):
+        if has_mark(a) or has_mark(b):
+            return either
         a, b = _number(a), _number(b)
+        if a is UNKNOWN or b is UNKNOWN:
+            return either
     return [{"==": a == b, "!=": a != b, "<": a < b, "<=": a <= b, ">": a > b, ">=": a >= b}[operator]]
 
 
@@ -323,11 +379,20 @@ def as_text(value) -> str:
         return ""
     if isinstance(value, bool):
         return str(value).lower()
-    if isinstance(value, float) and value.is_integer():
-        return str(int(value))
+    if isinstance(value, (int, float)):
+        # GitHub writes 15 digits, and an exponent sooner than Python does.
+        if value and 1e-4 <= abs(value) < 1e15 or str(value) in ("0", "0.0"):
+            text = str(int(value)) if value == int(value) else repr(value)
+            if len(text.strip("-0.").replace(".", "")) <= 15:
+                return text
+        return UNKNOWN_TEXT
     if isinstance(value, (dict, list)):
         return "Object" if isinstance(value, dict) else "Array"
     return str(value)
+
+
+def _no_constant(name: str):
+    raise ValueError(f"{name} isn't JSON")
 
 
 def _call(name: str, arguments: tuple):
@@ -339,21 +404,25 @@ def _call(name: str, arguments: tuple):
             braces = {"{{": "{", "}}": "}"}
             return re.sub(r"\{\{|\}\}|\{(\d+)\}", lambda m: braces.get(m[0]) or rest[int(m[1])], template)
         if name == "fromjson":
-            return json.loads(arguments[0], parse_int=float)
-        if name == "tojson":
-            return json.dumps(arguments[0], indent=2)
+            return json.loads(arguments[0], parse_int=float, parse_constant=_no_constant)
         if name == "contains" and isinstance(arguments[0], list):
-            return any(True in _compare("==", item, arguments[1]) for item in arguments[0])
+            answers = [_compare("==", item, arguments[1]) for item in arguments[0]]
+            return True if [True] in answers else UNKNOWN if [True, False] in answers else False
         if name == "join":
             items = arguments[0] if isinstance(arguments[0], list) else [arguments[0]]
             return as_text(arguments[1] if len(arguments) > 1 else ",").join(map(as_text, items))
         if name in ("contains", "startswith", "endswith"):
-            text, part = (as_text(argument).casefold() for argument in arguments)
+            text, part = map(as_text, arguments)
+            if any(isinstance(argument, (dict, list)) for argument in arguments):
+                return UNKNOWN
+            if has_mark(text + part) or not (text + part).isascii():
+                return UNKNOWN
+            text, part = text.upper(), part.upper()
             return {"contains": part in text, "startswith": text.startswith(part),
                     "endswith": text.endswith(part)}[name]
     except (IndexError, TypeError, ValueError):
         return UNKNOWN
-    return UNKNOWN  # success(), hashFiles() and whatever comes later
+    return UNKNOWN  # success(), hashFiles(), toJSON() and whatever comes later
 
 
 def _template(text: str) -> list[tuple[bool, str]]:
@@ -410,6 +479,17 @@ def matrix_legs(job: dict, context: dict) -> list[dict]:
     return _distinct(legs) if len(legs) <= MAX_VALUES else [Open()]
 
 
+def _surely_equal(a, b) -> bool:
+    if is_unknown(a) or is_unknown(b):
+        return False
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_surely_equal(a[key], b[key]) for key in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(map(_surely_equal, a, b))
+    number = all(isinstance(item, (int, float)) and not isinstance(item, bool) for item in (a, b))
+    return (number or type(a) is type(b)) and a == b
+
+
 def _expand(matrix) -> list[dict]:
     if not isinstance(matrix, dict):
         return [Open()]
@@ -425,17 +505,20 @@ def _expand(matrix) -> list[dict]:
     if picks is None:
         return [Open()]
     legs = [dict(zip(axes, pick, strict=True)) for pick in picks] if axes else []
+    # A leg goes only when it is certain that an entry matches it.
     if isinstance(exclude, list):
         legs = [
             leg for leg in legs
-            if not any(isinstance(entry, dict) and entry and all(leg.get(key) == value for key, value in entry.items())
+            if not any(isinstance(entry, dict) and entry
+                       and all(key in leg and _surely_equal(leg[key], value) for key, value in entry.items())
                        for entry in exclude)
         ]
     # An entry joins every leg whose own values it doesn't change, else it is a
     # leg of its own.
     originals = [(leg, dict(leg)) for leg in legs]
     for entry in include:
-        joined = [leg for leg, own in originals if all(own.get(key, value) == value for key, value in entry.items())]
+        joined = [leg for leg, own in originals 
+                  if all(key not in own or _surely_equal(own[key], value) for key, value in entry.items())]
         for leg in joined:
             leg.update(entry)
         if not joined:
@@ -446,7 +529,6 @@ def _expand(matrix) -> list[dict]:
 # ---------------------------------------------------------------------------
 # Runners
 
-RUN_ID = "<run id>"
 GITHUB_HOSTED = re.compile(r"(?:ubuntu|windows|macos)-.+", re.IGNORECASE)
 
 
@@ -460,19 +542,21 @@ class Target:
 def target(value, runners: tuple[str, ...]) -> Target:
     """What one resolved `runs-on` asks for."""
     if isinstance(value, dict):
-        shown = ", ".join(f"{key}: {as_text(item)}" for key, item in value.items())
+        shown = ", ".join(f"{key}: {as_text(item)}" for key, item in value.items()).replace(_MARK, "")
         return Target("unknown", f"{{{shown}}}", "a runner group: what is in it is set outside the workflow")
     labels = [as_text(item) for item in value] if isinstance(value, list) else [as_text(value)]
-    shown = labels[0] if len(labels) == 1 else f"[{', '.join(labels)}]"
-    # A hosted name is one even beside a label nobody can know.
-    if any(GITHUB_HOSTED.fullmatch(label.strip()) and not is_unknown(label) for label in labels):
-        return Target("github", shown)
+    shown = (labels[0] if len(labels) == 1 else f"[{', '.join(labels)}]").replace(_MARK, "")
     if len(labels) == 1 and labels[0].lower().startswith("runs-on="):
-        return Target("runs-on", shown, _label_problem(labels[0], runners))
+        return Target("runs-on", shown, _label_problem(labels[0], runners).replace(_MARK, ""))
+    known = not is_unknown(value) and not has_mark(value)
+    if len(labels) == 1 and GITHUB_HOSTED.fullmatch(labels[0].strip()) and known:
+        return Target("github", shown)
     if is_unknown(value):
         return Target("unknown", shown, "it can't be worked out from the workflow files")
     if not "".join(labels).strip():
         return Target("unknown", "(none)", "the job has no runs-on, or one that comes out empty")
+    if len(labels) > 1:
+        return Target("unknown", shown, "only a self-hosted runner has several labels, and it needs all of these")
     return Target("unknown", shown, "it isn't a runner this policy knows")
 
 
@@ -506,13 +590,13 @@ class Scenario:
     github: dict = field(hash=False, compare=False)
 
 
-def _github(event: str, repository: str, private: bool, *, ref_type=UNKNOWN, fork: bool | None = None) -> Open:
+def _github(event: str, repository: str, *, ref_type=UNKNOWN, fork: bool | None = None) -> Open:
     owner = repository.split("/")[0]
-    payload = Open(repository=Open(full_name=repository, private=private, owner=Open(login=owner)))
+    payload = Open(repository=Open(full_name=repository, owner=Open(login=owner)))
     if fork is None:
         payload["pull_request"] = None if event not in FORK_EVENTS else UNKNOWN
     else:
-        head = "someone-else/fork" if fork else repository
+        head = FORK if fork else repository
         payload["pull_request"] = Open(
             head=Open(repo=Open(full_name=head, fork=fork, owner=Open(login=head.split("/")[0]))),
             base=Open(repo=Open(full_name=repository, fork=False, owner=Open(login=owner))),
@@ -526,25 +610,23 @@ def triggers(doc: dict) -> dict[str, dict]:
     if isinstance(on, str):
         on = [on]
     if isinstance(on, list):
-        on = dict.fromkeys(map(str, on))
+        on = dict.fromkeys(map(as_text, on))
     if not isinstance(on, dict) or not on:
         raise ValueError("it has no events")
-    return {str(event): config if isinstance(config, dict) else {} for event, config in on.items()}
+    return {as_text(event).lower(): config if isinstance(config, dict) else {} for event, config in on.items()}
 
 
-def scenarios(event: str, config: dict, repository: str, private: bool) -> list[Scenario]:
+def scenarios(event: str, config: dict, repository: str) -> list[Scenario]:
     def on_ref(ref_type: str) -> Scenario:
-        name = event if event == "schedule" else f"{event} ({ref_type})"
-        return Scenario(event, name, True, _github(event, repository, private, ref_type=ref_type))
+        return Scenario(event, f"{event} ({ref_type})", True, _github(event, repository, ref_type=ref_type))
 
     if event == "pull_request":
-        ours = Scenario(event, event, True, _github(event, repository, private, ref_type="branch", fork=False))
+        ours = Scenario(event, event, True, _github(event, repository, ref_type="branch", fork=False))
         fork = Scenario(event, "pull_request (fork)", False,
-                        _github(event, repository, private, ref_type="branch", fork=True))
-        # A private repository runs no workflow for a fork's pull request.
-        return [ours] if private else [ours, fork]
+                        _github(event, repository, ref_type="branch", fork=True))
+        return [ours, fork]
     if event in FORK_EVENTS:
-        return [Scenario(event, event, False, _github(event, repository, private))]
+        return [Scenario(event, event, False, _github(event, repository))]
     if event == "push":
         # A filter for branches alone leaves tags out, and the other way round.
         branches = "branches" in config or "branches-ignore" in config
@@ -555,7 +637,18 @@ def scenarios(event: str, config: dict, repository: str, private: bool) -> list[
         return [on_ref("tag")]
     if event in ("workflow_dispatch", "create", "delete", "repository_dispatch"):
         return [on_ref("branch"), on_ref("tag")]
-    return [on_ref("branch")]
+    if event == "schedule":
+        return [Scenario(event, event, True, _github(event, repository, ref_type="branch"))]
+    return [Scenario(event, event, True, _github(event, repository))]
+
+
+def typed(value, kind: str | None):
+    """What an input is in the workflow that has it."""
+    if value is UNKNOWN or kind == "boolean" and isinstance(value, bool):
+        return value
+    if kind in ("boolean", "number"):
+        return value if kind == "number" and type(value) in (int, float) else UNKNOWN
+    return as_text(value)
 
 
 def dispatch_inputs(config: dict) -> dict:
@@ -568,7 +661,7 @@ def dispatch_inputs(config: dict) -> dict:
         elif spec.get("type") == "choice" and isinstance(spec.get("options"), list):
             values[name] = AnyOf(map(as_text, spec["options"]))
         else:  # whatever the person types
-            values[name] = AnyOf([*([spec["default"]] if "default" in spec else []), UNKNOWN])
+            values[name] = AnyOf([*([typed(spec["default"], spec.get("type"))] if "default" in spec else []), UNKNOWN])
     return values
 
 
@@ -672,13 +765,13 @@ class Reader:
 
     @staticmethod
     def call_inputs(config: dict, given, context: dict) -> dict:
-        given = given if isinstance(given, dict) else {}
+        given = {as_text(name).upper(): value for name, value in given.items()} if isinstance(given, dict) else {}
         empty = {"boolean": False, "number": 0.0}
         values = {}
         for name, spec in (config.get("inputs") or {}).items():
             spec = spec if isinstance(spec, dict) else {}
-            value = given.get(name, spec.get("default", empty.get(spec.get("type"), "")))
-            values[name] = AnyOf(resolve(value, context))
+            value = given.get(as_text(name).upper(), spec.get("default", empty.get(spec.get("type"), "")))
+            values[name] = AnyOf(typed(choice, spec.get("type")) for choice in resolve(value, context))
         return values
 
 
@@ -762,8 +855,8 @@ class Report:
     waived: list[str] = field(default_factory=list)
 
 
-def check(files: dict[str, str], config: Config, *, repository: str, private: bool, today: datetime.date,
-          tag: bool = False, get=fetch) -> Report:
+def check(files: dict[str, str], config: Config, *, repository: str, today: datetime.date, tag: bool = False,
+          get=fetch) -> Report:
     """Every job of a checkout's workflows, and what is wrong with its runner."""
     report = Report()
     reader = Reader(files, config.runners, get)
@@ -792,14 +885,15 @@ def check(files: dict[str, str], config: Config, *, repository: str, private: bo
             if path in called:
                 continue  # judged as part of the workflows that call it
             # Only other repositories call it: with any input, on their pushes
-            # and pull requests.
+            # and pull requests. Each caller's own check covers its call, so
+            # this is to find out before they do.
             inputs = dict.fromkeys(events["workflow_call"].get("inputs") or {}, UNKNOWN)
             starts = [(scenario, inputs) for event in ("push", "pull_request")
-                      for scenario in scenarios(event, {"branches": []}, repository, private)]
+                      for scenario in scenarios(event, {"branches": []}, CALLER)]
         else:
             starts = [(scenario, dispatch_inputs(config_) if event == "workflow_dispatch" else {})
                       for event, config_ in events.items() if event not in ("workflow_call", *FORBIDDEN_EVENTS)
-                      for scenario in scenarios(event, config_, repository, private)]
+                      for scenario in scenarios(event, config_, repository)]
         for event in FORBIDDEN_EVENTS:
             if event in events:
                 report.findings.append(Finding(
@@ -873,8 +967,9 @@ def exempt(exemptions: list[Exemption], use: Use) -> Exemption | None:
 
 
 def _one_line(text: str) -> str:
-    """Text from a pull request, unable to start a line of its own."""
-    return "".join(c if c.isprintable() else "?" for c in " ".join(text.split()))
+    """Text from a pull request, unable to start a line of its own or to be a
+    command inside one, which GitHub's older ##[command] can be."""
+    return "".join(c if c.isprintable() else "?" for c in " ".join(text.split())).replace("##[", "## [")
 
 
 def _escape(text: str, *, value: bool = False) -> str:
@@ -893,7 +988,7 @@ def show(report: Report, files: dict[str, str], repository: str) -> str:
     lines = [f"{repository}: {len(files)} workflows, {len(jobs)} jobs"]
     for job, labels in jobs.items():
         lines.append(f"job {_one_line(job)}")
-        lines += [f"  on {name}: {_one_line(' or '.join(choices))}" for name, choices in labels.items()]
+        lines += [f"  on {_one_line(name)}: {_one_line(' or '.join(choices))}" for name, choices in labels.items()]
     lines += [f"allowed: {_one_line(text)}" for text in report.waived]
     lines += [f"{f.level}: {_one_line(f'{f.workflow} {f.job}'.strip())}: {_one_line(f.message)}"
               for f in report.findings]
@@ -911,11 +1006,18 @@ def annotations(report: Report, files: dict[str, str]) -> str:
     return "\n".join(out)
 
 
+def no_link(root: Path, path: Path) -> Path:
+    """The path, unless a symbolic link in it could lead out of the checkout."""
+    if any(part.is_symlink() for part in (path, *path.parents) if part != root and part.is_relative_to(root)):
+        raise PolicyError(f"{path.relative_to(root)} is a symbolic link, or in one")
+    return path
+
+
 def read_checkout(root: Path) -> dict[str, str]:
-    folder = root / ".github" / "workflows"
+    folder = no_link(root, root / ".github" / "workflows")
     paths = [p for p in sorted(folder.glob("*")) if p.suffix in (".yml", ".yaml")] if folder.is_dir() else []
     try:
-        return {p.relative_to(root).as_posix(): p.read_text(encoding="utf-8") for p in paths}
+        return {p.relative_to(root).as_posix(): no_link(root, p).read_text(encoding="utf-8") for p in paths}
     except (OSError, UnicodeDecodeError) as err:
         raise PolicyError(f"a workflow can't be read: {err}") from err
 
@@ -924,7 +1026,6 @@ def main(arguments: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Hold a checkout's workflows to the organization's runners.")
     parser.add_argument("--repository", required=True, help="owner/name")
     parser.add_argument("--root", type=Path, default=Path("."), help="the checkout (default: here)")
-    parser.add_argument("--private", action="store_true", help="a private repository, which runs no fork's pull request")
     parser.add_argument("--tag", action="store_true", help="a tag's checkout, whose [rollback] has no last day")
     options = parser.parse_args(arguments)
     if options.repository.split("/")[0].casefold() != OWNER:
@@ -933,10 +1034,9 @@ def main(arguments: list[str] | None = None) -> int:
     today = datetime.datetime.now(datetime.timezone.utc).date()
     try:
         files = read_checkout(options.root)
-        path = options.root / CONFIG
+        path = no_link(options.root, options.root / CONFIG)
         config = read_config(path.read_text(encoding="utf-8") if path.is_file() else "", today)
-        report = check(files, config, repository=options.repository, private=options.private, today=today,
-                       tag=options.tag)
+        report = check(files, config, repository=options.repository, today=today, tag=options.tag)
     except (PolicyError, OSError, UnicodeDecodeError) as err:
         print(f"::error::{_escape(str(err))}" if os.environ.get("GITHUB_ACTIONS") else f"error: {err}")
         return 2

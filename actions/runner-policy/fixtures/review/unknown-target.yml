@@ -3,7 +3,7 @@
 # expect: review variable: <unknown>: it can't be worked out from the workflow files
 # expect: review computed: <unknown>: it can't be worked out from the workflow files
 # expect: review broken: <unknown>: it can't be worked out from the workflow files
-# expect: review self-hosted: [self-hosted, linux]: it isn't a runner this policy knows
+# expect: review self-hosted: [self-hosted, linux]: only a self-hosted runner has several labels
 # expect: review custom: big-runner: it isn't a runner this policy knows
 # expect: review group: {group: larger}: a runner group: what is in it is set outside the workflow
 # expect: review missing: (none): the job has no runs-on, or one that comes out empty

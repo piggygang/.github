@@ -5,7 +5,7 @@
 # expect: reject windows: Windows-2025 is a GitHub-hosted runner
 # expect: reject mac: macos-latest is a GitHub-hosted runner
 # expect: reject list: ubuntu-slim is a GitHub-hosted runner
-# expect: reject several: [self-hosted, ubuntu-24.04] is a GitHub-hosted runner
+# expect: review several: [self-hosted, ubuntu-24.04]: only a self-hosted runner has several labels
 on:
   push:
     branches: [main]

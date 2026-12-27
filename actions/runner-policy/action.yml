@@ -19,11 +19,9 @@ runs:
       shell: bash
       run: |
         options=()
-        if [[ $PRIVATE == true ]]; then options+=(--private); fi
         if [[ $GITHUB_REF_TYPE == tag ]]; then options+=(--tag); fi
         /usr/bin/python3 -I -B "$GITHUB_ACTION_PATH/policy.py" \
           --repository "$GITHUB_REPOSITORY" --root "$GITHUB_WORKSPACE" "${options[@]}"
       env:
-        PRIVATE: ${{ github.event.repository.private }}
         # Reads a called workflow of another repository, when there is one.
         GITHUB_TOKEN: ${{ github.token }}
