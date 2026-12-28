@@ -1,0 +1,17 @@
+# RunsOn, but not the runner the organization settled on.
+# expect: review fixed-id: a RunsOn label starts with runs-on=${{ github.run_id }}
+# expect: review unnamed: the runner is not named, and this repository may use 2cpu-linux-x64
+# expect: review larger: the runner is 16cpu-linux-x64, and this repository may use 2cpu-linux-x64
+# expect: review image: the RunsOn label sets family, image, which this policy doesn't know
+# expect: review twice: the RunsOn label sets an option twice
+# expect: review partly: part of the RunsOn label can't be worked out from the workflow files
+on:
+  push:
+    branches: [main]
+jobs:
+  fixed-id: {runs-on: runs-on=1/runner=2cpu-linux-x64, steps: [{run: "true"}]}
+  unnamed: {runs-on: "runs-on=${{ github.run_id }}", steps: [{run: "true"}]}
+  larger: {runs-on: "runs-on=${{ github.run_id }}/runner=16cpu-linux-x64", steps: [{run: "true"}]}
+  image: {runs-on: "runs-on=${{ github.run_id }}/runner=2cpu-linux-x64/family=c7/image=mine", steps: [{run: "true"}]}
+  twice: {runs-on: "runs-on=${{ github.run_id }}/runner=2cpu-linux-x64/runner=16cpu-linux-x64", steps: [{run: "true"}]}
+  partly: {runs-on: "runs-on=${{ github.run_id }}/runner=${{ vars.SIZE }}", steps: [{run: "true"}]}

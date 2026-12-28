@@ -1,0 +1,27 @@
+name: Runner policy
+description: Fails when a job of this repository's workflows can get a runner that the organization's policy doesn't allow
+
+# A step of a job the repository already has, after its checkout:
+#
+#   - uses: piggygang/.github/actions/runner-policy@<full commit SHA>
+#
+# README.md has the rules, the exceptions and the rollback.
+runs:
+  using: composite
+  steps:
+    # This repository has no workflow of its own, so the policy is tested where
+    # it is used, on the runner that is about to trust its answer.
+    - name: The policy passes its own tests
+      shell: bash
+      run: /usr/bin/python3 -I -B "$GITHUB_ACTION_PATH/test_policy.py"
+
+    - name: Every job has a runner it may have
+      shell: bash
+      run: |
+        options=()
+        if [[ $GITHUB_REF_TYPE == tag ]]; then options+=(--tag); fi
+        /usr/bin/python3 -I -B "$GITHUB_ACTION_PATH/policy.py" \
+          --repository "$GITHUB_REPOSITORY" --root "$GITHUB_WORKSPACE" "${options[@]}"
+      env:
+        # Reads a called workflow of another repository, when there is one.
+        GITHUB_TOKEN: ${{ github.token }}

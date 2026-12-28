@@ -1,0 +1,10 @@
+on:
+  workflow_call:
+    inputs:
+      runner:
+        type: string
+        default: ubuntu-latest
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    steps: [{run: "true"}]

@@ -1,0 +1,26 @@
+# Nothing here is a hosted label, and nothing says that it isn't one.
+# expect: review output: <unknown>: it can't be worked out from the workflow files
+# expect: review variable: <unknown>: it can't be worked out from the workflow files
+# expect: review computed: <unknown>: it can't be worked out from the workflow files
+# expect: review broken: <unknown>: it can't be worked out from the workflow files
+# expect: review self-hosted: [self-hosted, linux]: only a self-hosted runner has several labels
+# expect: review custom: big-runner: it isn't a runner this policy knows
+# expect: review group: {group: larger}: a runner group: what is in it is set outside the workflow
+# expect: review missing: (none): the job has no runs-on, or one that comes out empty
+# expect: review empty: (none): the job has no runs-on, or one that comes out empty
+on:
+  push:
+    branches: [main]
+jobs:
+  output: {runs-on: "${{ needs.pick.outputs.runner }}", steps: [{run: "true"}]}
+  variable: {runs-on: "${{ vars.RUNNER }}", steps: [{run: "true"}]}
+  computed:
+    strategy: {matrix: "${{ fromJSON(needs.pick.outputs.matrix) }}"}
+    runs-on: ${{ matrix.os }}
+    steps: [{run: "true"}]
+  broken: {runs-on: "${{ github.event_name = 'push' }}", steps: [{run: "true"}]}
+  self-hosted: {runs-on: [self-hosted, linux], steps: [{run: "true"}]}
+  custom: {runs-on: big-runner, steps: [{run: "true"}]}
+  group: {runs-on: {group: larger}, steps: [{run: "true"}]}
+  missing: {steps: [{run: "true"}]}
+  empty: {runs-on: "${{ matrix.os }}", steps: [{run: "true"}]}

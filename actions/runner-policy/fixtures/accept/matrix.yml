@@ -1,0 +1,25 @@
+# The one hosted leg is excluded, and each entry of `include` names a runner.
+on:
+  schedule:
+    - cron: "0 4 * * 1"
+jobs:
+  axis:
+    strategy:
+      max-parallel: 2
+      matrix:
+        runner: ["runs-on=${{ github.run_id }}/runner=2cpu-linux-x64", ubuntu-latest]
+        node: [22, 24]
+        exclude:
+          - runner: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    steps: [{run: "true"}]
+  include:
+    strategy:
+      matrix:
+        include:
+          - leg: one
+            runner: runs-on=${{ github.run_id }}/runner=2cpu-linux-x64
+          - leg: two
+            runner: runs-on=${{ github.run_id }}/runner=2cpu-linux-x64/volume=60gb
+    runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
+    steps: [{run: "true"}]

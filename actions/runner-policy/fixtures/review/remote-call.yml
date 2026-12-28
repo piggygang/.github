@@ -1,0 +1,14 @@
+# Called workflows of other repositories: one that can change after the check,
+# one that GitHub doesn't give, and something that isn't a workflow.
+# expect: review moving: @main can move after this check: pin a full commit SHA
+# expect: review unreadable: the called workflow can't be read: not in this test
+# expect: review missing: the called workflow can't be read: no such file
+# expect: review action: the called workflow can't be read: it isn't the path of a workflow
+on:
+  push:
+    branches: [main]
+jobs:
+  moving: {uses: someone/else/.github/workflows/build.yml@main}
+  unreadable: {uses: someone/else/.github/workflows/build.yml@0123456789abcdef0123456789abcdef01234567}
+  missing: {uses: ./.github/workflows/nowhere.yml}
+  action: {uses: actions/checkout@v7}
