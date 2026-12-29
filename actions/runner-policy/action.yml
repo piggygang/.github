@@ -9,8 +9,8 @@ description: Fails when a job of this repository's workflows can get a runner th
 runs:
   using: composite
   steps:
-    # This repository has no workflow of its own, so the policy is tested where
-    # it is used, on the runner that is about to trust its answer.
+    # Tested where it is used, on the runner that is about to trust its answer,
+    # and on every pull request of this repository (.github/workflows/codeql.yml).
     - name: The policy passes its own tests
       shell: bash
       run: /usr/bin/python3 -I -B "$GITHUB_ACTION_PATH/test_policy.py"
