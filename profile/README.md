@@ -120,4 +120,6 @@ Next.js 16 App Router, React 19, Tailwind v4, Node 24 and pnpm 11, on Vercel.
 
 <sub>Piggy SOL Gang · Piggy Girl Gang · Piggy Gang · Pig Mud · $PIGGY</sub>
 
+<sub>CI runs on <a href="https://runs-on.com">RunsOn</a> runners in our own AWS account.</sub>
+
 </div>

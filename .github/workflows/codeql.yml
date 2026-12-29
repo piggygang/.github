@@ -1,0 +1,50 @@
+name: CodeQL
+
+# GitHub's code scanning, which its default setup ran until this file took
+# over, on the organization's RunsOn runners. Default setup can't use those, so
+# it is off in the repository's settings, and has to stay off: while it is on,
+# GitHub refuses the results of this workflow.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Weekly, for the queries that are new since the last push.
+    - cron: "41 17 * * 2"
+
+concurrency:
+  group: codeql-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ${{ (github.repository_owner != 'piggygang' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-24.04' || format('runs-on={0}/runner=2cpu-linux-x64', github.run_id) }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      # Uploads the results.
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        # The runner policy's Python, and the workflows with the action itself.
+        language: [python, actions]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:${{ matrix.language }}
+      # The policy of this very commit: its own tests, and then this workflow.
+      - if: ${{ !cancelled() && matrix.language == 'actions' }}
+        uses: ./actions/runner-policy

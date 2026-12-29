@@ -1,0 +1,10 @@
+on:
+  workflow_call:
+    inputs:
+      size:
+        type: string
+        default: 2cpu
+jobs:
+  build:
+    runs-on: runs-on=${{ github.run_id }}/runner=${{ inputs.size }}-linux-x64
+    steps: [{run: "true"}]

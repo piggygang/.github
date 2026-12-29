@@ -1,0 +1,12 @@
+# The called workflow's default is our runner, and so is what the second call
+# gives it.
+on:
+  push:
+    branches: [main]
+jobs:
+  default:
+    uses: ./.github/workflows/called-runner-input.yml
+  given:
+    uses: ./.github/workflows/called-runner-input.yml
+    with:
+      size: 2cpu

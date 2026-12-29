@@ -1,0 +1,12 @@
+# A job of its own for forks: its `if` keeps it from ever running for us, and
+# the other one from running for them.
+on: pull_request
+jobs:
+  ours:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: runs-on=${{ github.run_id }}/runner=2cpu-linux-x64
+    steps: [{run: "true"}]
+  forks:
+    if: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+    runs-on: ubuntu-24.04
+    steps: [{run: "true"}]

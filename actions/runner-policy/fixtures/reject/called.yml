@@ -1,0 +1,17 @@
+# A hosted label behind a call: the default of an input, what a call gives it,
+# and a call inside a call.
+# expect: reject default/build: ubuntu-latest is a GitHub-hosted runner
+# expect: reject given/build: windows-latest is a GitHub-hosted runner
+# expect: reject nested/inner/build: ubuntu-latest is a GitHub-hosted runner
+on:
+  push:
+    branches: [main]
+jobs:
+  default:
+    uses: ./.github/workflows/called-hosted-default.yml
+  given:
+    uses: ./.github/workflows/called-hosted-default.yml
+    with:
+      runner: windows-latest
+  nested:
+    uses: ./.github/workflows/called-nested.yml

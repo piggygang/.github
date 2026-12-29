@@ -1,0 +1,16 @@
+# A manual run can pick a hosted runner, or type anything at all.
+# expect: reject choice: ubuntu-latest is a GitHub-hosted runner
+# expect: reject typed: ubuntu-24.04 is a GitHub-hosted runner
+# expect: review choice: other: it isn't a runner this policy knows
+# expect: review typed: <unknown>: it can't be worked out from the workflow files
+on:
+  workflow_dispatch:
+    inputs:
+      choice:
+        type: choice
+        options: [ubuntu-latest, other]
+      typed:
+        default: ubuntu-24.04
+jobs:
+  choice: {runs-on: "${{ inputs.choice }}", steps: [{run: "true"}]}
+  typed: {runs-on: "${{ inputs.typed }}", steps: [{run: "true"}]}

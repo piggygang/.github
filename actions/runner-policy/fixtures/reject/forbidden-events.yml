@@ -1,0 +1,11 @@
+# A fork's code with this repository's secrets, on whatever runner.
+# expect: reject : pull_request_target runs a fork's code with this repository's secrets and token
+# expect: reject : workflow_run runs a fork's code with this repository's secrets and token
+on:
+  pull_request_target:
+  workflow_run:
+    workflows: [CI]
+jobs:
+  label:
+    runs-on: ubuntu-24.04
+    steps: [{run: "true"}]

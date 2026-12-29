@@ -1,0 +1,19 @@
+# Every way to write a hosted label down.
+# expect: reject linux: ubuntu-latest is a GitHub-hosted runner
+# expect: reject arm: ubuntu-24.04-arm is a GitHub-hosted runner
+# expect: reject larger: ubuntu-latest-8-cores is a GitHub-hosted runner
+# expect: reject windows: Windows-2025 is a GitHub-hosted runner
+# expect: reject mac: macos-latest is a GitHub-hosted runner
+# expect: reject list: ubuntu-slim is a GitHub-hosted runner
+# expect: review several: [self-hosted, ubuntu-24.04]: only a self-hosted runner has several labels
+on:
+  push:
+    branches: [main]
+jobs:
+  linux: {runs-on: ubuntu-latest, steps: [{run: "true"}]}
+  arm: {runs-on: ubuntu-24.04-arm, steps: [{run: "true"}]}
+  larger: {runs-on: ubuntu-latest-8-cores, steps: [{run: "true"}]}
+  windows: {runs-on: Windows-2025, steps: [{run: "true"}]}
+  mac: {runs-on: macos-latest, steps: [{run: "true"}]}
+  list: {runs-on: [ubuntu-slim], steps: [{run: "true"}]}
+  several: {runs-on: [self-hosted, ubuntu-24.04], steps: [{run: "true"}]}

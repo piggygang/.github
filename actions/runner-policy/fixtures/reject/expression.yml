@@ -1,0 +1,24 @@
+# A hosted label that only some events reach.
+# expect: reject manual: on workflow_dispatch (branch), workflow_dispatch (tag): ubuntu-latest is a GitHub-hosted runner
+# expect: reject tag: on push (tag), workflow_dispatch (tag): ubuntu-24.04 is a GitHub-hosted runner
+# expect: reject inverted: on pull_request: ubuntu-24.04 is a GitHub-hosted runner
+# expect: reject inverted: on pull_request (fork): runs-on=<run id>/runner=2cpu-linux-x64: a fork's code would run on RunsOn
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  manual:
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && 'ubuntu-latest' || format('runs-on={0}/runner=2cpu-linux-x64', github.run_id) }}
+    steps: [{run: "true"}]
+  # `on: push` without a filter runs for tags as well.
+  tag:
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ github.ref_type == 'tag' && 'ubuntu-24.04' || format('runs-on={0}/runner=2cpu-linux-x64', github.run_id) }}
+    steps: [{run: "true"}]
+  # The fork check the wrong way round.
+  inverted:
+    if: github.event_name == 'pull_request'
+    runs-on: ${{ github.event.pull_request.head.repo.full_name == github.repository && 'ubuntu-24.04' || format('runs-on={0}/runner=2cpu-linux-x64', github.run_id) }}
+    steps: [{run: "true"}]
