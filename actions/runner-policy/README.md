@@ -108,4 +108,4 @@ uv run --no-project --with pyyaml python -I test_policy.py
 uv run --no-project --with pyyaml python -I policy.py --repository piggygang/<name> --root <checkout>
 ```
 
-Every workflow in `fixtures/accept`, `reject` and `review` says in its `# expect:` lines what the policy finds in it. The action runs these tests before each check, on the runner that is about to trust the answer. That is also the only CI this directory has, so take a change to a repository that uses it, by its commit, before you merge it here.
+Every workflow in `fixtures/accept`, `reject` and `review` says in its `# expect:` lines what the policy finds in it. The action runs these tests before each check, on the runner that is about to trust the answer. This repository's own pull requests run them too, in `codeql.yml`'s `Analyze (actions)`, where the policy checks that one workflow. The repositories that use it have far more, so take a change to one of them, by its commit, before you merge it here.
